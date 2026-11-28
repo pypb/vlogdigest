@@ -10,7 +10,7 @@ import os
 import smtplib
 import subprocess
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
+from email.utils import formatdate, make_msgid, parseaddr
 from typing import TYPE_CHECKING
 
 import httpx
@@ -77,7 +77,9 @@ def build_email(cfg: EmailConfig, subject: str, body: str, level: str) -> EmailM
     msg["From"] = cfg.sender
     msg["To"] = ", ".join(cfg.to)
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=cfg.sender.rpartition("@")[2] or None)
+    # The sender may have a display name: "vlogdigest <noreply@example.com>".
+    domain = parseaddr(cfg.sender)[1].rpartition("@")[2]
+    msg["Message-ID"] = make_msgid(domain=domain or None)
     if level == "high":
         msg["X-Priority"] = "2"
         msg["Importance"] = "high"

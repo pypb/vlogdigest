@@ -39,7 +39,8 @@ are computed by vlogdigest itself and are there with or without an LLM.
 
 1. Each **check** runs a few LogsQL `stats` queries: one for the window
    (default the last 24 h) and one or more for the baseline (the same window
-   on each of the previous 7 days).
+   on each of the previous 7 days). With `window_end: midnight` the window
+   is instead the calendar day before the run, in your `timezone`.
 2. The deviations are computed in plain code. No LLM is involved, so this
    part is deterministic and cheap:
    - **volume**: lines per group (host, app, ...). Flags *spikes* and *drops*

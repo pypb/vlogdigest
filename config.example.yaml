@@ -18,6 +18,12 @@ victorialogs:
 # The window that is analysed, compared with the same window in each of the
 # previous `periods` baseline periods (here: today vs the last 7 days).
 window: 24h
+# Where the window ends: "now" (default), or "midnight" for the last
+# midnight in `timezone`. With window: 1d and window_end: midnight, a run any
+# time today covers exactly yesterday, and each baseline period is a whole
+# day before it: schedule it shortly after midnight for a daily report.
+# window_end: midnight
+# timezone: Europe/Stockholm   # IANA name; default: the system's local time
 baseline:
   periods: 7
   period: 1d

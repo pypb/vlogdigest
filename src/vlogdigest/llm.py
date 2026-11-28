@@ -56,7 +56,7 @@ SCHEMA: dict[str, Any] = {
 SYSTEM_PROMPT = """\
 You are an experienced site reliability engineer reviewing the daily log \
 digest of a small self-hosted environment. A program has already compared \
-the last {window} of logs with a baseline of {baseline} and produced the \
+the logs of {window} with a baseline of {baseline} and produced the \
 findings below. Your job is to decide what needs the operator's attention.
 
 Finding kinds:
@@ -238,6 +238,8 @@ def assess(
     cfg: Config,
     results: list[CheckResult],
     client: ollama.Client | None = None,
+    *,
+    window_label: str | None = None,
 ) -> Assessment:
     """Ask the configured models in turn; raise LLMError if all fail."""
     llm = cfg.llm
@@ -247,7 +249,7 @@ def assess(
     if redactor:
         data = redactor.obj(data)
     system = SYSTEM_PROMPT.format(
-        window=cfg.window,
+        window=window_label or cfg.window_label(None),
         baseline=f"{cfg.baseline_periods} × {cfg.baseline_period}",
     )
     user = "Findings:\n" + json.dumps(data, indent=1, ensure_ascii=False)

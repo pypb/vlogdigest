@@ -80,10 +80,14 @@ def _select_checks(cfg: Config, names: list[str] | None) -> list[CheckConfig]:
     return [c for c in cfg.checks if c.name in names]
 
 
-def _run_checks(cfg: Config, checks: list[CheckConfig]) -> list[CheckResult]:
+def _run_checks(
+    cfg: Config,
+    checks: list[CheckConfig],
+    end: datetime | None,
+) -> list[CheckResult]:
     results = []
     with VictoriaLogs(cfg.victorialogs) as client:
-        runner = Runner(cfg, client)
+        runner = Runner(cfg, client, end)
         for c in checks:
             r = runner.run(c)
             log.info(
@@ -100,7 +104,11 @@ def _run_checks(cfg: Config, checks: list[CheckConfig]) -> list[CheckResult]:
 def _triage(digest: Digest) -> None:
     """Add the LLM's assessment, or the reason there is none."""
     try:
-        digest.assessment = assess(digest.cfg, digest.results)
+        digest.assessment = assess(
+            digest.cfg,
+            digest.results,
+            window_label=digest.window_label,
+        )
     except LLMError as e:
         digest.llm_error = str(e)
     except Exception as e:
@@ -151,7 +159,11 @@ def main(argv: list[str] | None = None) -> int:
         _out(f"{args.config}: ok, {len(cfg.checks)} checks")
         return EXIT_OK
 
-    digest = Digest(cfg, _run_checks(cfg, checks), datetime.now().astimezone())
+    now = datetime.now().astimezone()
+    end = cfg.window_end_at(now)
+    if end is not None:
+        log.info("window: %s", cfg.window_label(end))
+    digest = Digest(cfg, _run_checks(cfg, checks, end), now, window_end=end)
     if cfg.llm.enabled and not args.no_llm and not digest.quiet:
         _triage(digest)
 

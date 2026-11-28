@@ -13,8 +13,10 @@ import os
 import re
 import shlex
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NoReturn
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -28,7 +30,18 @@ CHECK_TYPES = ("volume", "threshold", "patterns")
 SEVERITIES = ("info", "warning", "critical")
 EMAIL_SECURITY = ("starttls", "ssl", "none")
 DEFAULT_SMTP_PORT = {"ssl": 465, "starttls": 587, "none": 25}
-TOP_LEVEL_KEYS = {"victorialogs", "checks", "window", "baseline", "llm", "notify", "output"}
+TOP_LEVEL_KEYS = {
+    "victorialogs",
+    "checks",
+    "window",
+    "window_end",
+    "timezone",
+    "baseline",
+    "llm",
+    "notify",
+    "output",
+}
+WINDOW_ENDS = ("now", "midnight")
 
 
 class ConfigError(Exception):
@@ -286,6 +299,11 @@ class Config:
     victorialogs: VictoriaLogsConfig
     checks: list[CheckConfig]
     window: str = "24h"
+    # "now", or "midnight": the window ends at the last midnight in timezone,
+    # e.g. window 1d run any time today covers all of yesterday.
+    window_end: str = "now"
+    # IANA name like Europe/Stockholm; empty means the system's local time.
+    timezone: str = ""
     baseline_periods: int = 7
     baseline_period: str = "1d"
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -301,6 +319,25 @@ class Config:
     def baseline_period_s(self) -> int:
         """One baseline period in seconds."""
         return parse_duration(self.baseline_period)
+
+    @property
+    def tz(self) -> ZoneInfo | None:
+        """The configured time zone, or None for the system's local time."""
+        return ZoneInfo(self.timezone) if self.timezone else None
+
+    def window_end_at(self, now: datetime) -> datetime | None:
+        """Return where the window ends: None for now, else the last midnight."""
+        if self.window_end == "now":
+            return None
+        local = now.astimezone(self.tz)
+        return local.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def window_label(self, end: datetime | None) -> str:
+        """Describe the window: ``the last 24h``, or its start and end times."""
+        if end is None:
+            return f"the last {self.window}"
+        start = end - timedelta(seconds=self.window_s)
+        return f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M %Z}".rstrip()
 
 
 def _build[T](cls: type[T], data: JSON, path: str) -> T:
@@ -382,6 +419,8 @@ def parse_config(raw: JSON) -> Config:
         victorialogs=_build(VictoriaLogsConfig, raw["victorialogs"], "victorialogs"),
         checks=_parse_checks(raw.get("checks") or []),
         window=str(raw.get("window", "24h")),
+        window_end=str(raw.get("window_end", "now")),
+        timezone=str(raw.get("timezone", "")),
         baseline_periods=periods,
         baseline_period=period,
         llm=_build(LLMConfig, raw.get("llm") or {}, "llm"),
@@ -394,6 +433,13 @@ def parse_config(raw: JSON) -> Config:
         raise ConfigError(str(e)) from e
     if window_s > period_s:
         _fail("window must not be longer than baseline.period")
+    if cfg.window_end not in WINDOW_ENDS:
+        _fail(f"window_end must be one of {WINDOW_ENDS}")
+    try:
+        _ = cfg.tz
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        msg = f"timezone: unknown time zone {cfg.timezone!r}"
+        raise ConfigError(msg) from e
     return cfg
 
 

@@ -110,7 +110,7 @@ def test_cli_sends_digest_when_llm_crashes(
     fake = FakeVL([(r"offset", [{"hostname": "h", "n": "5"}])])
     monkeypatch.setattr(cli, "VictoriaLogs", lambda _cfg: fake)
 
-    def boom(*_args: object) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
         msg = "model exploded"
         raise RuntimeError(msg)
 

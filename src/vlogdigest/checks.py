@@ -24,6 +24,8 @@ from .normalize import normalize
 from .vlogs import stats_query, time_filter
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from .config import CheckConfig, Config
 
 log = logging.getLogger(__name__)
@@ -175,9 +177,13 @@ def _deviation(f: Finding) -> float:
 class Runner:
     """Runs checks against VictoriaLogs."""
 
-    def __init__(self, cfg: Config, client: LogQuerier) -> None:
-        """Remember the time settings and the client."""
+    def __init__(self, cfg: Config, client: LogQuerier, end: datetime | None = None) -> None:
+        """Remember the time settings and the client.
+
+        ``end`` is where the window ends; None means now.
+        """
         self.client = client
+        self.end = end
         self.window = cfg.window_s
         self.period = cfg.baseline_period_s
         self.periods = cfg.baseline_periods
@@ -204,6 +210,9 @@ class Runner:
                 log.warning("check %s: %s", res.check.name, msg)
         return rows
 
+    def _tf(self, window_s: int, offset_s: int = 0) -> str:
+        return time_filter(window_s, offset_s, end=self.end)
+
     @staticmethod
     def _key_dict(check: CheckConfig, key: Key) -> dict[str, str]:
         return dict(zip(check.by, key, strict=True))
@@ -213,7 +222,7 @@ class Runner:
     def _volume(self, check: CheckConfig, res: CheckResult) -> None:
         def counts(offset: int) -> dict[Key, int]:
             q = stats_query(
-                time_filter(self.window, offset),
+                self._tf(self.window, offset),
                 check.filter,
                 by=check.by,
                 pipes=check.pipes,
@@ -255,16 +264,14 @@ class Runner:
         """
         span = self.period * self.periods
         limit = check.limit * 4
-        q = stats_query(
-            time_filter(span, self.window), check.filter, by=by, pipes=pipes, limit=limit
-        )
+        q = stats_query(self._tf(span, self.window), check.filter, by=by, pipes=pipes, limit=limit)
         totals = _group(self._q(res, q, limit), check, with_msg=with_msg)
         scale = self.window / span
         return {k: v * scale for k, v in totals.items()}
 
     def _threshold(self, check: CheckConfig, res: CheckResult) -> None:
         q = stats_query(
-            time_filter(self.window),
+            self._tf(self.window),
             check.filter,
             by=check.by,
             pipes=check.pipes,
@@ -286,9 +293,7 @@ class Runner:
     def _patterns(self, check: CheckConfig, res: CheckResult) -> None:
         pipes = f"{check.pipes} | collapse_nums".strip()
         by = [*check.by, "_msg"]
-        q = stats_query(
-            time_filter(self.window), check.filter, by=by, pipes=pipes, limit=check.limit
-        )
+        q = stats_query(self._tf(self.window), check.filter, by=by, pipes=pipes, limit=check.limit)
         current = _group(self._q(res, q, check.limit), check, with_msg=True)
         base = self._baseline_mean(check, res, by, pipes, with_msg=True)
 
