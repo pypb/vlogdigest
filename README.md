@@ -191,6 +191,8 @@ the `keyUsage` extension, which older home-made CAs sometimes lack.
 
 ## LLM notes
 
+- vlogdigest talks to Ollama through the official
+  [`ollama`](https://pypi.org/project/ollama/) client library.
 - The model sees only the findings, so 8–20B local models do a good job.
   `gpt-oss:20b` (fits in 16 GB VRAM) works well; `qwen3:8b` is a fair
   fallback. Models are tried in order: `model`, then `fallback_models`.
@@ -208,6 +210,10 @@ uv sync                     # creates .venv with the dev tools, from uv.lock
 uv run pytest -q && uv run ruff check . && uv run ruff format --check .
 uv run vlogdigest --dry-run -v
 ```
+
+Ruff runs with every rule enabled (`select = ["ALL"]`); the few exceptions
+are listed with their reasons in `pyproject.toml`. The `lint` workflow runs
+it on every push.
 
 Dependencies are pinned in `uv.lock`; after changing them in
 `pyproject.toml`, run `uv lock` and commit both.

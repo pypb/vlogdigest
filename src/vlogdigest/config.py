@@ -1,3 +1,5 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Load and validate the YAML config.
 
 String values may reference environment variables as ``${NAME}`` or
@@ -12,28 +14,38 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import NoReturn
 
 import yaml
 
 from .durations import parse_duration
 
+type JSON = dict[str, JSON] | list[JSON] | str | int | float | bool | None
+
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 CHECK_TYPES = ("volume", "threshold", "patterns")
 SEVERITIES = ("info", "warning", "critical")
+EMAIL_SECURITY = ("starttls", "ssl", "none")
+DEFAULT_SMTP_PORT = {"ssl": 465, "starttls": 587, "none": 25}
+TOP_LEVEL_KEYS = {"victorialogs", "checks", "window", "baseline", "llm", "notify", "output"}
 
 
 class ConfigError(Exception):
-    pass
+    """The config file is missing, unreadable or invalid."""
+
+
+def _fail(msg: str) -> NoReturn:
+    raise ConfigError(msg)
 
 
 def _check_ca(section: str, ca_file: str) -> None:
     if ca_file and not Path(ca_file).is_file():
-        raise ConfigError(f"{section}.ca_file: {ca_file} does not exist")
+        _fail(f"{section}.ca_file: {ca_file} does not exist")
 
 
-def _expand(value: Any, path: str) -> Any:
+def _expand(value: JSON, path: str) -> JSON:
+    """Replace ``${NAME}`` and ``${NAME:-default}`` in every string."""
     if isinstance(value, str):
 
         def repl(m: re.Match[str]) -> str:
@@ -42,7 +54,7 @@ def _expand(value: Any, path: str) -> Any:
                 return os.environ[name]
             if default is not None:
                 return default
-            raise ConfigError(f"{path}: environment variable {name} is not set")
+            _fail(f"{path}: environment variable {name} is not set")
 
         return _ENV_RE.sub(repl, value)
     if isinstance(value, dict):
@@ -54,6 +66,8 @@ def _expand(value: Any, path: str) -> Any:
 
 @dataclass
 class VictoriaLogsConfig:
+    """Where and how to query VictoriaLogs."""
+
     url: str
     username: str = ""
     password: str = ""
@@ -64,11 +78,14 @@ class VictoriaLogsConfig:
     verify_tls: bool = True
 
     def __post_init__(self) -> None:
+        """Validate the CA file."""
         _check_ca("victorialogs", self.ca_file)
 
 
 @dataclass
 class CheckConfig:
+    """One check; see the example config for what each field does."""
+
     name: str
     type: str
     filter: str = "*"
@@ -92,41 +109,55 @@ class CheckConfig:
     # patterns
     new_min_count: int = 1
     spike_ratio: float = 5.0
+    ignore_re: list[re.Pattern[str]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        """Coerce and validate the fields."""
+        self._coerce_lists()
+        self._check_numbers()
+        self._check_choices()
+        try:
+            self.ignore_re = [re.compile(p) for p in self.ignore]
+        except re.error as e:
+            msg = f"check {self.name}: bad ignore regex: {e}"
+            raise ConfigError(msg) from e
+
+    def _coerce_lists(self) -> None:
         for name in ("by", "normalize_fields", "ignore"):
             v = getattr(self, name)
             if isinstance(v, str):
                 setattr(self, name, [v])
             elif not isinstance(v, list):
-                raise ConfigError(f"check {self.name}: {name} must be a list")
-        for name, minimum in (("ratio", 1), ("spike_ratio", 1)):
-            if not isinstance(getattr(self, name), (int, float)) or getattr(self, name) <= minimum:
-                raise ConfigError(f"check {self.name}: {name} must be a number above {minimum}")
+                _fail(f"check {self.name}: {name} must be a list")
+
+    def _check_numbers(self) -> None:
+        for name in ("ratio", "spike_ratio"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int | float) or v <= 1:
+                _fail(f"check {self.name}: {name} must be a number above 1")
         for name in ("limit", "max_findings", "threshold", "new_min_count"):
-            if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
-                raise ConfigError(f"check {self.name}: {name} must be a whole number >= 1")
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                _fail(f"check {self.name}: {name} must be a whole number >= 1")
+
+    def _check_choices(self) -> None:
         if self.type not in CHECK_TYPES:
-            raise ConfigError(f"check {self.name}: type must be one of {CHECK_TYPES}")
+            _fail(f"check {self.name}: type must be one of {CHECK_TYPES}")
         if self.severity not in SEVERITIES:
-            raise ConfigError(f"check {self.name}: severity must be one of {SEVERITIES}")
+            _fail(f"check {self.name}: severity must be one of {SEVERITIES}")
         if self.pipes and not self.pipes.lstrip().startswith("|"):
-            raise ConfigError(f"check {self.name}: pipes must start with '|'")
+            _fail(f"check {self.name}: pipes must start with '|'")
         if "n" in self.by or "_msg" in self.by:
-            raise ConfigError(f"check {self.name}: 'n' and '_msg' cannot be by fields")
+            _fail(f"check {self.name}: 'n' and '_msg' cannot be by fields")
         extra = set(self.normalize_fields) - set(self.by)
         if extra:
-            raise ConfigError(
-                f"check {self.name}: normalize_fields not in by: {', '.join(sorted(extra))}"
-            )
-        try:
-            self.ignore_re = [re.compile(p) for p in self.ignore]
-        except re.error as e:
-            raise ConfigError(f"check {self.name}: bad ignore regex: {e}") from e
+            _fail(f"check {self.name}: normalize_fields not in by: {', '.join(sorted(extra))}")
 
 
 @dataclass
 class LLMConfig:
+    """The optional triage by a model served by Ollama."""
+
     enabled: bool = False
     url: str = "http://localhost:11434"
     model: str = ""
@@ -134,7 +165,7 @@ class LLMConfig:
     timeout: float = 600.0
     num_ctx: int = 16384
     temperature: float = 0.2
-    think: Any = None
+    think: bool | str | None = None
     keep_alive: str | None = None
     redact: bool = True
     redact_patterns: list[str] = field(default_factory=list)
@@ -149,15 +180,18 @@ class LLMConfig:
     verify_tls: bool = True
 
     def __post_init__(self) -> None:
+        """Validate the combination of options."""
         if self.enabled and not self.model:
-            raise ConfigError("llm.model is required when llm.enabled is true")
+            _fail("llm.model is required when llm.enabled is true")
         if self.api_key and self.username:
-            raise ConfigError("llm: use either api_key or username/password, not both")
+            _fail("llm: use either api_key or username/password, not both")
         _check_ca("llm", self.ca_file)
 
 
 @dataclass
 class NtfyConfig:
+    """Push notifications through ntfy."""
+
     url: str
     topic: str
     token: str = ""
@@ -166,18 +200,19 @@ class NtfyConfig:
     click: str = ""
     tags: list[str] = field(default_factory=lambda: ["mag"])
     title: str = "vlogdigest"
+    timeout: float = 30.0
     ca_file: str = ""
     verify_tls: bool = True
 
     def __post_init__(self) -> None:
+        """Validate the CA file."""
         _check_ca("notify.ntfy", self.ca_file)
-
-
-EMAIL_SECURITY = ("starttls", "ssl", "none")
 
 
 @dataclass
 class EmailConfig:
+    """E-mail over SMTP."""
+
     host: str
     to: list[str]
     sender: str  # "from" in the YAML
@@ -191,34 +226,40 @@ class EmailConfig:
     verify_tls: bool = True
 
     def __post_init__(self) -> None:
+        """Coerce ``to`` to a list and fill in the default port."""
         _check_ca("notify.email", self.ca_file)
         if isinstance(self.to, str):
             self.to = [self.to]
         if not self.to:
-            raise ConfigError("notify.email.to needs at least one address")
+            _fail("notify.email.to needs at least one address")
         if self.security not in EMAIL_SECURITY:
-            raise ConfigError(f"notify.email.security must be one of {EMAIL_SECURITY}")
+            _fail(f"notify.email.security must be one of {EMAIL_SECURITY}")
         if not self.port:
-            self.port = {"ssl": 465, "starttls": 587, "none": 25}[self.security]
+            self.port = DEFAULT_SMTP_PORT[self.security]
 
 
 @dataclass
 class ScriptConfig:
+    """A command that gets the digest as JSON on stdin."""
+
     command: list[str]
     timeout: float = 60.0
     env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Split a string command and stringify the environment."""
         if isinstance(self.command, str):
             self.command = shlex.split(self.command)
         if not self.command:
-            raise ConfigError("notify.script.command must not be empty")
+            _fail("notify.script.command must not be empty")
         self.command = [str(c) for c in self.command]
         self.env = {str(k): str(v) for k, v in self.env.items()}
 
 
 @dataclass
 class NotifyConfig:
+    """All notification channels; each one is optional."""
+
     ntfy: NtfyConfig | None = None
     email: EmailConfig | None = None
     script: ScriptConfig | None = None
@@ -226,17 +267,22 @@ class NotifyConfig:
 
     @property
     def any(self) -> bool:
+        """Whether any channel is configured."""
         return bool(self.ntfy or self.email or self.script)
 
 
 @dataclass
 class OutputConfig:
+    """Optional files for the full report."""
+
     markdown: str = ""
     json: str = ""
 
 
 @dataclass
 class Config:
+    """The whole config."""
+
     victorialogs: VictoriaLogsConfig
     checks: list[CheckConfig]
     window: str = "24h"
@@ -248,103 +294,119 @@ class Config:
 
     @property
     def window_s(self) -> int:
+        """The window in seconds."""
         return parse_duration(self.window)
 
     @property
     def baseline_period_s(self) -> int:
+        """One baseline period in seconds."""
         return parse_duration(self.baseline_period)
 
 
-def _build(cls: type, data: Any, path: str) -> Any:
+def _build[T](cls: type[T], data: JSON, path: str) -> T:
     if not isinstance(data, dict):
-        raise ConfigError(f"{path}: expected a mapping")
-    known = set(cls.__dataclass_fields__)
-    unknown = set(data) - known
+        _fail(f"{path}: expected a mapping")
+    unknown = set(data) - set(cls.__dataclass_fields__)
     if unknown:
-        raise ConfigError(f"{path}: unknown keys: {', '.join(sorted(unknown))}")
+        _fail(f"{path}: unknown keys: {', '.join(sorted(unknown))}")
     try:
         return cls(**data)
     except TypeError as e:
-        raise ConfigError(f"{path}: {e}") from e
+        msg = f"{path}: {e}"
+        raise ConfigError(msg) from e
 
 
-def parse_config(raw: dict[str, Any]) -> Config:
-    raw = _expand(raw, "config")
-    if not isinstance(raw, dict):
-        raise ConfigError("config: expected a mapping")
-    allowed = {"victorialogs", "checks", "window", "baseline", "llm", "notify", "output"}
-    unknown = set(raw) - allowed
-    if unknown:
-        raise ConfigError(f"config: unknown keys: {', '.join(sorted(unknown))}")
-    if "victorialogs" not in raw:
-        raise ConfigError("config: victorialogs is required")
-
-    checks_raw = raw.get("checks") or []
-    if not isinstance(checks_raw, list):
-        raise ConfigError("checks: expected a list")
-    if not checks_raw:
-        raise ConfigError("config: at least one check is required")
-    checks = [_build(CheckConfig, c, f"checks[{i}]") for i, c in enumerate(checks_raw)]
+def _parse_checks(raw: JSON) -> list[CheckConfig]:
+    if not isinstance(raw, list):
+        _fail("checks: expected a list")
+    if not raw:
+        _fail("config: at least one check is required")
+    checks = [_build(CheckConfig, c, f"checks[{i}]") for i, c in enumerate(raw)]
     names = [c.name for c in checks]
     dupes = {n for n in names if names.count(n) > 1}
     if dupes:
-        raise ConfigError(f"checks: duplicate names: {', '.join(sorted(dupes))}")
+        _fail(f"checks: duplicate names: {', '.join(sorted(dupes))}")
+    return checks
 
-    baseline = raw.get("baseline") or {}
-    if not isinstance(baseline, dict) or set(baseline) - {"periods", "period"}:
-        raise ConfigError("baseline: expected a mapping with periods and period")
+
+def _parse_baseline(raw: JSON) -> tuple[int, str]:
+    if not isinstance(raw, dict) or set(raw) - {"periods", "period"}:
+        _fail("baseline: expected a mapping with periods and period")
     try:
-        periods = int(baseline.get("periods", 7))
+        periods = int(raw.get("periods", 7))
     except (TypeError, ValueError) as e:
-        raise ConfigError("baseline.periods must be a whole number") from e
-    notify_raw = dict(raw.get("notify") or {})
-    ntfy = notify_raw.pop("ntfy", None)
-    email = notify_raw.pop("email", None)
-    script = notify_raw.pop("script", None)
-    notify = _build(NotifyConfig, notify_raw, "notify")
+        msg = "baseline.periods must be a whole number"
+        raise ConfigError(msg) from e
+    if periods < 1:
+        _fail("baseline.periods must be at least 1")
+    return periods, str(raw.get("period", "1d"))
+
+
+def _parse_notify(raw: JSON) -> NotifyConfig:
+    if not isinstance(raw, dict):
+        _fail("notify: expected a mapping")
+    rest = dict(raw)
+    ntfy = rest.pop("ntfy", None)
+    email = rest.pop("email", None)
+    script = rest.pop("script", None)
+    notify = _build(NotifyConfig, rest, "notify")
     if ntfy:
         notify.ntfy = _build(NtfyConfig, ntfy, "notify.ntfy")
     if email:
         if not isinstance(email, dict):
-            raise ConfigError("notify.email: expected a mapping")
-        email = dict(email)
+            _fail("notify.email: expected a mapping")
         if "from" not in email:
-            raise ConfigError("notify.email.from is required")
-        email["sender"] = email.pop("from")
+            _fail("notify.email.from is required")
+        email = {k: v for k, v in email.items() if k != "from"} | {"sender": email["from"]}
         notify.email = _build(EmailConfig, email, "notify.email")
     if script:
-        if isinstance(script, (str, list)):
+        if isinstance(script, str | list):
             script = {"command": script}
         notify.script = _build(ScriptConfig, script, "notify.script")
+    return notify
 
+
+def parse_config(raw: JSON) -> Config:
+    """Validate a parsed YAML document and return the config."""
+    raw = _expand(raw, "config")
+    if not isinstance(raw, dict):
+        _fail("config: expected a mapping")
+    unknown = set(raw) - TOP_LEVEL_KEYS
+    if unknown:
+        _fail(f"config: unknown keys: {', '.join(sorted(unknown))}")
+    if "victorialogs" not in raw:
+        _fail("config: victorialogs is required")
+
+    periods, period = _parse_baseline(raw.get("baseline") or {})
     cfg = Config(
         victorialogs=_build(VictoriaLogsConfig, raw["victorialogs"], "victorialogs"),
-        checks=checks,
+        checks=_parse_checks(raw.get("checks") or []),
         window=str(raw.get("window", "24h")),
         baseline_periods=periods,
-        baseline_period=str(baseline.get("period", "1d")),
+        baseline_period=period,
         llm=_build(LLMConfig, raw.get("llm") or {}, "llm"),
-        notify=notify,
+        notify=_parse_notify(raw.get("notify") or {}),
         output=_build(OutputConfig, raw.get("output") or {}, "output"),
     )
     try:
         window_s, period_s = cfg.window_s, cfg.baseline_period_s
     except ValueError as e:
         raise ConfigError(str(e)) from e
-    if cfg.baseline_periods < 1:
-        raise ConfigError("baseline.periods must be at least 1")
     if window_s > period_s:
-        raise ConfigError("window must not be longer than baseline.period")
+        _fail("window must not be longer than baseline.period")
     return cfg
 
 
 def load_config(path: str | Path) -> Config:
+    """Read, parse and validate the config file."""
     try:
-        text = Path(path).read_text()
+        text = Path(path).read_text(encoding="utf-8")
     except OSError as e:
-        raise ConfigError(f"cannot read {path}: {e}") from e
+        msg = f"cannot read {path}: {e}"
+        raise ConfigError(msg) from e
     try:
         raw = yaml.safe_load(text)
     except yaml.YAMLError as e:
-        raise ConfigError(f"{path}: {e}") from e
+        msg = f"{path}: {e}"
+        raise ConfigError(msg) from e
     return parse_config(raw or {})
