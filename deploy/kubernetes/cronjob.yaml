@@ -1,0 +1,75 @@
+# Example: run vlogdigest every morning. Put your config in the ConfigMap
+# (kubectl create configmap vlogdigest-config --from-file=config.yaml) and
+# the credentials it references as ${...} in the Secret.
+#
+# For a private CA, add it to a ConfigMap too
+# (kubectl create configmap vlogdigest-ca --from-file=ca.pem) and point
+# ca_file at /etc/vlogdigest/ca.pem in the config. If you don't need one,
+# remove the ca volume and its mount.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: vlogdigest
+spec:
+  schedule: "0 7 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: vlogdigest
+              image: ghcr.io/pypb/vlogdigest:0.1.0
+              args: ["-v"]
+              envFrom:
+                - secretRef:
+                    name: vlogdigest
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: ca
+                  mountPath: /etc/vlogdigest
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: vlogdigest-config
+            - name: ca
+              configMap:
+                name: vlogdigest-ca
+                optional: true
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vlogdigest
+stringData:
+  VL_USERNAME: reader
+  VL_PASSWORD: change-me
+  NTFY_TOPIC: my-digest
+  NTFY_TOKEN: ""

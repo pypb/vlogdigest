@@ -1,0 +1,14 @@
+__pycache__/
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+# Your real config stays out of the repo.
+config.yaml
+*.local.yaml
+# Certificates and keys
+*.pem
+*.crt
+*.key

@@ -1,0 +1,161 @@
+# vlogdigest example config. Copy to config.yaml (ignored by git) and adapt.
+# Any string may use ${ENV_VAR} or ${ENV_VAR:-default}.
+
+victorialogs:
+  url: http://victorialogs:9428     # /select/logsql/query is appended
+  # Basic auth (e.g. vmauth in front of VictoriaLogs) or a bearer token.
+  username: ${VL_USERNAME:-}
+  password: ${VL_PASSWORD:-}
+  # bearer_token: ${VL_TOKEN}
+  # headers: {AccountID: "0", ProjectID: "0"}   # multitenancy
+  timeout: 120
+  # TLS, here and for llm, ntfy and email: ca_file adds a PEM CA bundle to
+  # the system trust store (SSL_CERT_FILE works too); verify_tls: false
+  # turns verification off.
+  # ca_file: /etc/vlogdigest/ca.pem
+  # verify_tls: true
+
+# The window that is analysed, compared with the same window in each of the
+# previous `periods` baseline periods (here: today vs the last 7 days).
+window: 24h
+baseline:
+  periods: 7
+  period: 1d
+
+checks:
+  # volume: lines per group now vs each baseline period. Flags spikes and
+  # drops (ratio AND z-score must both be exceeded), groups that went
+  # silent, and groups that are new.
+  - name: volume-by-host
+    type: volume
+    description: Log lines per host.
+    filter: "hostname:*"
+    by: [hostname]
+    min_count: 200      # ignore groups smaller than this, now and in the baseline
+    ratio: 3            # spike at >= 3x the baseline mean, drop at <= 1/3
+    zscore: 3
+    silent_min: 20      # report silence only for groups that usually log this much
+    severity: warning   # info, warning or critical
+
+  # threshold: lines matching a filter per group, flagged at >= threshold.
+  - name: ssh-auth-failures
+    type: threshold
+    description: Failed SSH logins per host.
+    filter: '"Failed password" or "Invalid user" or "authentication failure"'
+    by: [hostname, unit]
+    # Normalize these by fields like messages, so session-12.scope and
+    # session-345.scope are one group.
+    normalize_fields: [unit]
+    threshold: 5
+    severity: critical
+
+  - name: failed-units
+    type: threshold
+    description: systemd units that failed.
+    filter: '"Failed with result" or "Failed to start"'
+    by: [hostname, unit]
+    normalize_fields: [unit]
+    threshold: 1
+
+  - name: oom-and-crashloops
+    type: threshold
+    description: OOM kills and Kubernetes restart loops.
+    filter: '"Out of memory" or "oom-kill" or "OOMKilled" or "CrashLoopBackOff" or "Back-off restarting"'
+    by: [hostname, namespace, container]
+    severity: critical
+
+  # Extra LogsQL pipes run before the stats, e.g. to extract fields. Here:
+  # 5xx responses in nginx access logs (combined format) per host.
+  - name: http-5xx
+    type: threshold
+    description: 5xx responses from nginx per host.
+    filter: "service_name:nginx"
+    pipes: >-
+      | extract '"<method> <path> <proto>" <status> '
+      | filter status:~"^5"
+    by: [hostname]
+    threshold: 50
+
+  # patterns: matching lines grouped by message (numbers and ids collapsed).
+  # Flags patterns missing from the baseline and ones much more frequent.
+  - name: error-patterns
+    type: patterns
+    description: Error-level log lines grouped by message pattern.
+    filter: 'level:~"(?i)^(err|error|crit|critical|alert|emerg|fatal)$"'
+    by: [hostname, unit, service_name, namespace, container]
+    normalize_fields: [unit]
+    new_min_count: 1    # report new patterns seen at least this often
+    min_count: 5        # and known ones at least this often ...
+    spike_ratio: 5      # ... and this many times their baseline mean
+    max_findings: 20    # per check, in the report and for the LLM
+    ignore:             # regexes matched against "field=value ... message"
+      - 'Interface "veth<N>" not found'
+
+# Optional triage by an LLM served by Ollama. It only sees the findings above
+# (a few KB of JSON), never raw logs. If it fails, the digest is sent anyway.
+llm:
+  enabled: false
+  url: http://localhost:11434
+  model: gpt-oss:20b
+  fallback_models: [qwen3:8b]
+  # Ollama itself has no auth. For a proxy in front of it, or the Ollama
+  # cloud API (url: https://ollama.com), use either of:
+  # api_key: ${OLLAMA_API_KEY}     # sent as "Authorization: Bearer ..."
+  # username: ${OLLAMA_USERNAME}   # basic auth
+  # password: ${OLLAMA_PASSWORD}
+  # headers: {X-Custom: value}     # extra headers; these win over the above
+  # ca_file: /etc/vlogdigest/ca.pem
+  timeout: 600
+  num_ctx: 16384
+  # think: low          # for reasoning models: true/false or low/medium/high
+  # keep_alive: 5m      # how long Ollama keeps the model loaded afterwards
+  # Replace IPs and e-mail addresses (plus these regexes) with placeholders
+  # before sending, and put them back in the answer. Recommended for cloud
+  # models.
+  redact: true
+  redact_patterns: []
+  # Tell the model about your environment; it makes the triage much better.
+  context: |
+    Small self-hosted environment. Describe your hosts and what is expected
+    here, e.g. "backup1 only runs at night", "web1 is internet-facing".
+
+# Every configured channel gets the digest; one failing does not stop the
+# others. With none configured, the report is printed to stdout.
+notify:
+  when_quiet: true      # also send "all quiet", so silence means it did not run
+
+  # Push notification with the short version (ntfy's limit is 4 KB).
+  ntfy:
+    url: https://ntfy.sh
+    topic: ${NTFY_TOPIC}
+    token: ${NTFY_TOKEN:-}
+    # click: https://grafana.example.com/   # opened when tapping the notification
+    # tags: [mag]
+    # title: vlogdigest
+    # ca_file: /etc/vlogdigest/ca.pem
+
+  # E-mail with the full report as plain text (Markdown).
+  # email:
+  #   host: smtp.example.com
+  #   security: starttls   # starttls (port 587), ssl (465) or none (25)
+  #   # port: 587
+  #   username: ${SMTP_USERNAME:-}
+  #   password: ${SMTP_PASSWORD:-}
+  #   from: vlogdigest@example.com
+  #   to: [you@example.com]
+  #   subject: vlogdigest  # prefix; the counts and level are appended
+  #   # ca_file: /etc/vlogdigest/ca.pem
+
+  # Any command, for Slack, Matrix, Gotify, a web page, ... It gets the
+  # digest as JSON on stdin (as output.json, plus "title", "short" and
+  # "markdown") and VLOGDIGEST_TITLE, _LEVEL, _FINDINGS and _QUIET in its
+  # environment. A non-zero exit code counts as a failed notification.
+  # script:
+  #   command: [/usr/local/bin/digest-hook, --channel, ops]
+  #   timeout: 60
+  #   env: {HOOK_URL: "${HOOK_URL}"}
+
+# Optional files with the full report.
+output:
+  markdown: ""          # e.g. /reports/latest.md
+  json: ""
