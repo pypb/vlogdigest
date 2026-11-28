@@ -18,7 +18,7 @@ classifiers = [
   "Topic :: System :: Monitoring",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
