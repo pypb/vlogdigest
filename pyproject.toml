@@ -9,11 +9,13 @@ description = "Daily digest of anomalies, new errors and security events in Vict
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 dependencies = ["PyYAML>=6"]
 keywords = ["victorialogs", "logs", "anomaly-detection", "ollama", "ntfy", "homelab"]
 classifiers = [
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: System :: Logging",
   "Topic :: System :: Monitoring",
 ]
@@ -29,7 +31,7 @@ version = { attr = "vlogdigest.__version__" }
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "BLE"]
