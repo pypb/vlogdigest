@@ -64,13 +64,17 @@ for the LLM.
 
 ## Install
 
+With [uv](https://docs.astral.sh/uv/):
+
 ```sh
-pip install git+https://github.com/pypb/vlogdigest
-# or
+uv tool install git+https://github.com/pypb/vlogdigest
+# or run it without installing
+uvx --from git+https://github.com/pypb/vlogdigest vlogdigest --version
+# or the container image
 docker run --rm -v $PWD/config.yaml:/config/config.yaml:ro ghcr.io/pypb/vlogdigest --dry-run
 ```
 
-Requires Python 3.11+ and a VictoriaLogs release that has the
+Requires Python 3.13 or 3.14 and a VictoriaLogs release that has the
 [`collapse_nums`](https://docs.victoriametrics.com/victorialogs/logsql/#collapse_nums-pipe) pipe.
 
 ## Usage
@@ -200,9 +204,13 @@ the `keyUsage` extension, which older home-made CAs sometimes lack.
 ## Development
 
 ```sh
-pip install -e '.[dev]'
-pytest -q && ruff check . && ruff format --check .
+uv sync                     # creates .venv with the dev tools, from uv.lock
+uv run pytest -q && uv run ruff check . && uv run ruff format --check .
+uv run vlogdigest --dry-run -v
 ```
+
+Dependencies are pinned in `uv.lock`; after changing them in
+`pyproject.toml`, run `uv lock` and commit both.
 
 ## License
 
