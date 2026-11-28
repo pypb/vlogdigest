@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import UTC, timedelta
 from typing import TYPE_CHECKING, Any, Self
 
 import httpx
@@ -15,6 +16,7 @@ from .durations import format_duration
 from .tls import ssl_context
 
 if TYPE_CHECKING:
+    from datetime import datetime
     from types import TracebackType
 
     from .config import VictoriaLogsConfig
@@ -29,12 +31,20 @@ class VictoriaLogsError(Exception):
     """A query failed."""
 
 
-def time_filter(window_s: int, offset_s: int = 0) -> str:
-    """Return a ``_time`` filter for a window ending ``offset_s`` ago."""
-    f = f"_time:{format_duration(window_s)}"
-    if offset_s:
-        f += f" offset {format_duration(offset_s)}"
-    return f
+def time_filter(window_s: int, offset_s: int = 0, *, end: datetime | None = None) -> str:
+    """Return a ``_time`` filter for a window ending ``offset_s`` before ``end``.
+
+    Without ``end`` the window is relative to now (``_time:1d offset 2d``);
+    with it, an absolute half-open range (``_time:[start, stop)``) in UTC.
+    """
+    if end is None:
+        f = f"_time:{format_duration(window_s)}"
+        if offset_s:
+            f += f" offset {format_duration(offset_s)}"
+        return f
+    stop = end.astimezone(UTC) - timedelta(seconds=offset_s)
+    start = stop - timedelta(seconds=window_s)
+    return f"_time:[{start:%Y-%m-%dT%H:%M:%SZ}, {stop:%Y-%m-%dT%H:%M:%SZ})"
 
 
 def stats_query(

@@ -30,6 +30,13 @@ class Digest:
     generated: datetime
     assessment: Assessment | None = None
     llm_error: str | None = None
+    # Where the window ends; None means it ended when the digest was made.
+    window_end: datetime | None = None
+
+    @property
+    def window_label(self) -> str:
+        """The window in words, for the report and the LLM."""
+        return self.cfg.window_label(self.window_end)
 
     @property
     def flagged(self) -> list[CheckResult]:
@@ -128,7 +135,8 @@ def render_markdown(d: Digest) -> str:
         f"# vlogdigest {d.generated:%Y-%m-%d %H:%M %Z}".rstrip(),
         "",
         (
-            f"Window {cfg.window}, baseline {cfg.baseline_periods} × {cfg.baseline_period}. "
+            f"Window: {d.window_label}; baseline {cfg.baseline_periods} × "
+            f"{cfg.baseline_period} before it. "
             f"{d.finding_count} finding{'s' * (d.finding_count != 1)} in {len(d.flagged)} "
             f"of {len(d.results)} checks."
         ),
@@ -165,7 +173,7 @@ def render_markdown(d: Digest) -> str:
 def render_short(d: Digest, max_bytes: int = 3800, per_check: int = 5) -> str:
     """Return a compact version for push notifications (ntfy's limit is 4096 bytes)."""
     if d.quiet:
-        return f"All {len(d.results)} checks quiet (window {d.cfg.window})."
+        return f"All {len(d.results)} checks quiet ({d.window_label})."
     out: list[str] = []
     if d.assessment:
         out += _assessment_md(d.assessment, "")[1:]
@@ -191,6 +199,7 @@ def to_json(d: Digest) -> dict[str, Any]:
     return {
         "generated": d.generated.isoformat(),
         "window": d.cfg.window,
+        "window_end": d.window_end.isoformat() if d.window_end else None,
         "baseline": {"periods": d.cfg.baseline_periods, "period": d.cfg.baseline_period},
         "level": d.level,
         "assessment": d.assessment.to_dict() if d.assessment else None,
