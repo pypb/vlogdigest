@@ -1,3 +1,5 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Turn log lines and field values into stable patterns.
 
 VictoriaLogs' ``collapse_nums`` pipe already replaces decimal numbers with
@@ -23,6 +25,7 @@ MAX_PATTERN_LEN = 300
 
 
 def normalize(text: str, max_len: int = MAX_PATTERN_LEN) -> str:
+    """Return ``text`` with ids, numbers, colours and extra whitespace collapsed."""
     s = _ANSI_RE.sub("", text)
     s = _UUID_RE.sub("<N>", s)
     s = _HEX_RE.sub("<N>", s)

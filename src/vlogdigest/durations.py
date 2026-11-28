@@ -1,3 +1,5 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Durations in the LogsQL style: ``30s``, ``15m``, ``24h``, ``7d``, ``1w``, ``1h30m``."""
 
 from __future__ import annotations
@@ -13,10 +15,12 @@ def parse_duration(text: str) -> int:
     s = text.strip()
     parts = _PART_RE.findall(s)
     if not parts or "".join(n + u for n, u in parts) != s:
-        raise ValueError(f"invalid duration {text!r} (use e.g. 30m, 24h, 7d)")
+        msg = f"invalid duration {text!r} (use e.g. 30m, 24h, 7d)"
+        raise ValueError(msg)
     total = sum(int(n) * _UNITS[u] for n, u in parts)
     if total <= 0:
-        raise ValueError(f"duration {text!r} must be positive")
+        msg = f"duration {text!r} must be positive"
+        raise ValueError(msg)
     return total
 
 

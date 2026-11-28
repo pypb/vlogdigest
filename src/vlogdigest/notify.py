@@ -1,21 +1,26 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Deliver the digest: ntfy, e-mail (SMTP) and/or a custom script."""
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
 import smtplib
 import subprocess
-import urllib.error
-import urllib.request
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+from typing import TYPE_CHECKING
 
-from .config import EmailConfig, NotifyConfig, NtfyConfig, ScriptConfig
-from .report import Digest, render_markdown, render_short, to_json
+import httpx
+
+from .report import render_markdown, render_short, to_json
 from .tls import ssl_context
+
+if TYPE_CHECKING:
+    from .config import EmailConfig, NotifyConfig, NtfyConfig, ScriptConfig
+    from .report import Digest
 
 log = logging.getLogger(__name__)
 
@@ -24,10 +29,17 @@ PRIORITY = {"ok": 2, "low": 3, "medium": 3, "high": 4}
 
 
 class NotifyError(Exception):
-    pass
+    """A notification could not be delivered."""
 
 
-def send_ntfy(cfg: NtfyConfig, title: str, message: str, level: str, timeout: float = 30) -> None:
+def send_ntfy(
+    cfg: NtfyConfig,
+    title: str,
+    message: str,
+    level: str,
+    transport: httpx.BaseTransport | None = None,
+) -> None:
+    """Publish the message to ntfy; ``transport`` is for tests."""
     payload = {
         "topic": cfg.topic,
         "title": title,
@@ -38,29 +50,28 @@ def send_ntfy(cfg: NtfyConfig, title: str, message: str, level: str, timeout: fl
     }
     if cfg.click:
         payload["click"] = cfg.click
-    headers = {"Content-Type": "application/json"}
+    headers = {}
+    auth: httpx.Auth | None = None
     if cfg.token:
         headers["Authorization"] = f"Bearer {cfg.token}"
     elif cfg.username:
-        cred = base64.b64encode(f"{cfg.username}:{cfg.password}".encode()).decode()
-        headers["Authorization"] = f"Basic {cred}"
-    # JSON publishing goes to the server root, with the topic in the body.
-    req = urllib.request.Request(
-        cfg.url.rstrip("/"), data=json.dumps(payload).encode(), headers=headers
-    )
-    ctx = ssl_context(cfg.ca_file, cfg.verify_tls)
+        auth = httpx.BasicAuth(cfg.username, cfg.password)
+    verify = ssl_context(cfg.ca_file, verify=cfg.verify_tls)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            resp.read()
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:300]
-        raise NotifyError(f"ntfy: HTTP {e.code}: {detail}") from e
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-        raise NotifyError(f"ntfy: {e}") from e
+        with httpx.Client(timeout=cfg.timeout, verify=verify, transport=transport) as client:
+            # JSON publishing goes to the server root, with the topic in the body.
+            resp = client.post(cfg.url.rstrip("/"), json=payload, headers=headers, auth=auth)
+    except httpx.HTTPError as e:
+        msg = f"ntfy: {e}"
+        raise NotifyError(msg) from e
+    if not resp.is_success:
+        msg = f"ntfy: HTTP {resp.status_code}: {resp.text[:300]}"
+        raise NotifyError(msg)
     log.info("sent to ntfy topic %s", cfg.topic)
 
 
 def build_email(cfg: EmailConfig, subject: str, body: str, level: str) -> EmailMessage:
+    """Return the digest e-mail, flagged important when the level is high."""
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = cfg.sender
@@ -75,12 +86,16 @@ def build_email(cfg: EmailConfig, subject: str, body: str, level: str) -> EmailM
 
 
 def send_email(cfg: EmailConfig, subject: str, body: str, level: str) -> None:
+    """Send the digest e-mail over SMTP."""
     msg = build_email(cfg, subject, body, level)
-    ctx = ssl_context(cfg.ca_file, cfg.verify_tls)
+    ctx = ssl_context(cfg.ca_file, verify=cfg.verify_tls)
     try:
         if cfg.security == "ssl":
             smtp: smtplib.SMTP = smtplib.SMTP_SSL(
-                cfg.host, cfg.port, timeout=cfg.timeout, context=ctx
+                cfg.host,
+                cfg.port,
+                timeout=cfg.timeout,
+                context=ctx,
             )
         else:
             smtp = smtplib.SMTP(cfg.host, cfg.port, timeout=cfg.timeout)
@@ -91,7 +106,8 @@ def send_email(cfg: EmailConfig, subject: str, body: str, level: str) -> None:
                 smtp.login(cfg.username, cfg.password)
             smtp.send_message(msg)
     except (smtplib.SMTPException, OSError) as e:
-        raise NotifyError(f"email via {cfg.host}:{cfg.port}: {e}") from e
+        msg = f"email via {cfg.host}:{cfg.port}: {e}"
+        raise NotifyError(msg) from e
     log.info("sent e-mail to %s", ", ".join(cfg.to))
 
 
@@ -112,7 +128,9 @@ def run_script(cfg: ScriptConfig, d: Digest, title: str) -> None:
     }
     name = cfg.command[0]
     try:
-        proc = subprocess.run(
+        # Running the configured command is the point of this channel; it
+        # comes from the config file, never from log data.
+        proc = subprocess.run(  # noqa: S603
             cfg.command,
             input=json.dumps(data, ensure_ascii=False),
             capture_output=True,
@@ -122,15 +140,16 @@ def run_script(cfg: ScriptConfig, d: Digest, title: str) -> None:
             check=False,
         )
     except subprocess.TimeoutExpired as e:
-        raise NotifyError(f"script {name}: timed out after {cfg.timeout:g}s") from e
+        msg = f"script {name}: timed out after {cfg.timeout:g}s"
+        raise NotifyError(msg) from e
     except OSError as e:
-        raise NotifyError(f"script {name}: {e}") from e
+        msg = f"script {name}: {e}"
+        raise NotifyError(msg) from e
     if proc.stdout.strip():
         log.info("script %s: %s", name, proc.stdout.strip()[-500:])
     if proc.returncode != 0:
-        raise NotifyError(
-            f"script {name}: exit code {proc.returncode}: {proc.stderr.strip()[-300:]}"
-        )
+        msg = f"script {name}: exit code {proc.returncode}: {proc.stderr.strip()[-300:]}"
+        raise NotifyError(msg)
     log.info("ran script %s", name)
 
 
@@ -154,9 +173,12 @@ def dispatch(cfg: NotifyConfig, d: Digest) -> list[str]:
         try:
             send()
         except NotifyError as err:
-            log.error("%s", err)
+            # Expected failures (server down, bad credentials): no traceback.
             errors.append(str(err))
-        except Exception as err:  # noqa: BLE001 - one channel must not stop the others
+        except Exception as err:
+            # One channel must not stop the others.
             log.exception("notification failed")
             errors.append(f"{type(err).__name__}: {err}")
+    for err in errors:
+        log.error("notification failed: %s", err)
     return errors

@@ -1,3 +1,5 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Triage of the findings by an LLM served by Ollama.
 
 The model only sees the findings computed by the checks, never raw logs, and
@@ -9,15 +11,18 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .checks import CheckResult
-from .config import Config, LLMConfig
+import httpx
+import ollama
+
 from .redact import Redactor
 from .tls import ssl_context
+
+if TYPE_CHECKING:
+    from .checks import CheckResult
+    from .config import JSON, Config, LLMConfig
 
 log = logging.getLogger(__name__)
 
@@ -82,12 +87,15 @@ steps. Everything specific belongs in items.
 
 @dataclass
 class Assessment:
+    """The model's verdict on a digest."""
+
     overall: str
     summary: str
     items: list[dict[str, str]] = field(default_factory=list)
     model: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the assessment as plain data."""
         return {
             "overall": self.overall,
             "summary": self.summary,
@@ -97,10 +105,11 @@ class Assessment:
 
 
 class LLMError(Exception):
-    pass
+    """The LLM triage failed."""
 
 
 def build_input(cfg: Config, results: list[CheckResult]) -> dict[str, Any]:
+    """Return the findings as the JSON document the model gets."""
     checks = []
     quiet = []
     for r in results:
@@ -129,51 +138,58 @@ def build_input(cfg: Config, results: list[CheckResult]) -> dict[str, Any]:
 
 
 def request_headers(llm: LLMConfig) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
+    """Return the auth and custom headers for Ollama.
+
+    The key is lowercase on purpose: the ollama client only keeps its own
+    OLLAMA_API_KEY handling out of the way for a lowercase ``authorization``.
+    """
+    headers: dict[str, str] = {}
     if llm.api_key:
-        headers["Authorization"] = f"Bearer {llm.api_key}"
+        headers["authorization"] = f"Bearer {llm.api_key}"
     elif llm.username:
         cred = base64.b64encode(f"{llm.username}:{llm.password}".encode()).decode()
-        headers["Authorization"] = f"Basic {cred}"
-    return {**headers, **llm.headers}
+        headers["authorization"] = f"Basic {cred}"
+    for k, v in llm.headers.items():
+        headers[k.lower() if k.lower() == "authorization" else k] = v
+    return headers
 
 
-def _chat(llm: LLMConfig, model: str, system: str, user: str) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "model": model,
-        "stream": False,
-        "format": SCHEMA,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "options": {"temperature": llm.temperature, "num_ctx": llm.num_ctx},
-    }
-    if llm.think is not None:
-        body["think"] = llm.think
-    if llm.keep_alive is not None:
-        body["keep_alive"] = llm.keep_alive
-    req = urllib.request.Request(
-        llm.url.rstrip("/") + "/api/chat",
-        data=json.dumps(body).encode(),
+def make_client(llm: LLMConfig, transport: httpx.BaseTransport | None = None) -> ollama.Client:
+    """Return an Ollama client; ``transport`` is for tests."""
+    return ollama.Client(
+        host=llm.url,
         headers=request_headers(llm),
+        timeout=llm.timeout,
+        verify=ssl_context(llm.ca_file, verify=llm.verify_tls),
+        transport=transport,
     )
-    ctx = ssl_context(llm.ca_file, llm.verify_tls)
+
+
+def chat(client: ollama.Client, llm: LLMConfig, model: str, system: str, user: str) -> JSON:
+    """Ask ``model`` and return its answer, parsed as JSON."""
     try:
-        with urllib.request.urlopen(req, timeout=llm.timeout, context=ctx) as resp:
-            reply = json.load(resp)
-    except json.JSONDecodeError as e:
-        raise LLMError(f"{model}: Ollama's reply is not JSON") from e
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:300]
-        raise LLMError(f"{model}: HTTP {e.code}: {detail}") from e
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-        raise LLMError(f"{model}: {e}") from e
-    if not isinstance(reply, dict):
-        raise LLMError(f"{model}: unexpected reply from Ollama")
-    content = (reply.get("message") or {}).get("content", "")
+        reply = client.chat(
+            model=model,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            format=SCHEMA,
+            options={"temperature": llm.temperature, "num_ctx": llm.num_ctx},
+            think=llm.think,
+            keep_alive=llm.keep_alive,
+            stream=False,
+        )
+    except ollama.ResponseError as e:
+        msg = f"{model}: HTTP {e.status_code}: {str(e.error)[:300]}"
+        raise LLMError(msg) from e
+    except (ollama.RequestError, httpx.HTTPError, ConnectionError, ValueError) as e:
+        # ValueError covers replies that are not JSON or not a chat response.
+        msg = f"{model}: {e}"
+        raise LLMError(msg) from e
+    content = reply.message.content or ""
     try:
-        out = json.loads(content)
+        return json.loads(content)
     except json.JSONDecodeError as e:
-        raise LLMError(f"{model}: answer is not JSON: {content[:200]!r}") from e
-    return out
+        msg = f"{model}: answer is not JSON: {content[:200]!r}"
+        raise LLMError(msg) from e
 
 
 MAX_SUMMARY = 600
@@ -193,9 +209,11 @@ def _clip_summary(text: str) -> str:
     return s
 
 
-def _validate(out: Any) -> dict[str, Any]:
+def validate_answer(out: JSON) -> dict[str, Any]:
+    """Check the answer against the schema, repairing what can be repaired."""
     if not isinstance(out, dict) or not isinstance(out.get("summary"), str):
-        raise LLMError("answer does not match the schema")
+        msg = "answer does not match the schema"
+        raise LLMError(msg)
     out["summary"] = _clip_summary(out["summary"])
     if out.get("overall") not in LEVELS:
         out["overall"] = "medium"
@@ -210,21 +228,27 @@ def _validate(out: Any) -> dict[str, Any]:
                 "title": str(it["title"]),
                 "detail": str(it.get("detail", "")),
                 "suggestion": str(it.get("suggestion", "")),
-            }
+            },
         )
     out["items"] = items
     return out
 
 
-def assess(cfg: Config, results: list[CheckResult]) -> Assessment:
+def assess(
+    cfg: Config,
+    results: list[CheckResult],
+    client: ollama.Client | None = None,
+) -> Assessment:
     """Ask the configured models in turn; raise LLMError if all fail."""
     llm = cfg.llm
+    client = client or make_client(llm)
     data = build_input(cfg, results)
     redactor = Redactor(llm.redact_patterns) if llm.redact else None
     if redactor:
         data = redactor.obj(data)
     system = SYSTEM_PROMPT.format(
-        window=cfg.window, baseline=f"{cfg.baseline_periods} × {cfg.baseline_period}"
+        window=cfg.window,
+        baseline=f"{cfg.baseline_periods} × {cfg.baseline_period}",
     )
     user = "Findings:\n" + json.dumps(data, indent=1, ensure_ascii=False)
     log.debug("llm input: %d characters", len(user))
@@ -232,7 +256,7 @@ def assess(cfg: Config, results: list[CheckResult]) -> Assessment:
     errors = []
     for model in [llm.model, *llm.fallback_models]:
         try:
-            out = _validate(_chat(llm, model, system, user))
+            out = validate_answer(chat(client, llm, model, system, user))
         except LLMError as e:
             msg = str(e) if str(e).startswith(f"{model}:") else f"{model}: {e}"
             log.warning("llm: %s", msg)
