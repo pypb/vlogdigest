@@ -1,28 +1,36 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Minimal VictoriaLogs client for the LogsQL query endpoint."""
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from typing import Any
+from typing import TYPE_CHECKING, Any, Self
 
-from .config import VictoriaLogsConfig
+import httpx
+
 from .durations import format_duration
 from .tls import ssl_context
 
+if TYPE_CHECKING:
+    from types import TracebackType
+
+    from .config import VictoriaLogsConfig
+
 log = logging.getLogger(__name__)
+
+# 5xx answers are retried; 4xx means a bad query or bad credentials.
+SERVER_ERROR = 500
 
 
 class VictoriaLogsError(Exception):
-    pass
+    """A query failed."""
 
 
 def time_filter(window_s: int, offset_s: int = 0) -> str:
+    """Return a ``_time`` filter for a window ending ``offset_s`` ago."""
     f = f"_time:{format_duration(window_s)}"
     if offset_s:
         f += f" offset {format_duration(offset_s)}"
@@ -30,15 +38,15 @@ def time_filter(window_s: int, offset_s: int = 0) -> str:
 
 
 def stats_query(
-    window_s: int,
-    offset_s: int,
+    time_range: str,
     flt: str,
+    *,
     by: list[str],
     pipes: str = "",
     limit: int = 0,
 ) -> str:
-    """Build ``<time> (<filter>) <pipes> | stats by (...) count() n``."""
-    q = f"{time_filter(window_s, offset_s)} ({flt.strip() or '*'})"
+    """Build ``<time_range> (<filter>) <pipes> | stats by (...) count() n``."""
+    q = f"{time_range} ({flt.strip() or '*'})"
     if pipes:
         q += f" {pipes.strip()}"
     by_clause = f"by ({', '.join(by)}) " if by else ""
@@ -49,37 +57,65 @@ def stats_query(
 
 
 class VictoriaLogs:
-    def __init__(self, cfg: VictoriaLogsConfig, retries: int = 2):
-        self.cfg = cfg
+    """Runs LogsQL queries; use as a context manager to close the connection."""
+
+    def __init__(
+        self,
+        cfg: VictoriaLogsConfig,
+        retries: int = 2,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        """Set up the HTTP client; ``transport`` is for tests."""
         self.retries = retries
-        self.endpoint = cfg.url.rstrip("/") + "/select/logsql/query"
-        self.headers = {"Accept": "application/json", **cfg.headers}
+        auth: httpx.Auth | None = None
+        headers = {"Accept": "application/json"}
         if cfg.bearer_token:
-            self.headers["Authorization"] = f"Bearer {cfg.bearer_token}"
+            headers["Authorization"] = f"Bearer {cfg.bearer_token}"
         elif cfg.username:
-            cred = f"{cfg.username}:{cfg.password}".encode()
-            self.headers["Authorization"] = "Basic " + base64.b64encode(cred).decode()
-        self.ssl_ctx = ssl_context(cfg.ca_file, cfg.verify_tls)
+            auth = httpx.BasicAuth(cfg.username, cfg.password)
+        self.client = httpx.Client(
+            base_url=cfg.url.rstrip("/"),
+            headers={**headers, **cfg.headers},
+            auth=auth,
+            timeout=cfg.timeout,
+            verify=ssl_context(cfg.ca_file, verify=cfg.verify_tls),
+            transport=transport,
+        )
+
+    def __enter__(self) -> Self:
+        """Return the client itself."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close the HTTP client."""
+        self.close()
+
+    def close(self) -> None:
+        """Close the HTTP client."""
+        self.client.close()
 
     def query(self, logsql: str) -> list[dict[str, Any]]:
         """Run a LogsQL query and return its rows."""
-        body = urllib.parse.urlencode({"query": logsql}).encode()
         log.debug("query: %s", logsql)
-        for attempt in range(self.retries + 1):
-            req = urllib.request.Request(self.endpoint, data=body, headers=self.headers)
+        attempt = 0
+        while True:
+            last = attempt >= self.retries
             try:
-                with urllib.request.urlopen(
-                    req, timeout=self.cfg.timeout, context=self.ssl_ctx
-                ) as resp:
-                    text = resp.read().decode("utf-8", "replace")
-                break
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")[:500]
-                # 4xx is a bad query or bad credentials; retrying won't help.
-                if e.code < 500 or attempt == self.retries:
-                    raise VictoriaLogsError(f"HTTP {e.code} for {logsql!r}: {detail}") from e
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                if attempt == self.retries:
-                    raise VictoriaLogsError(f"{self.endpoint}: {e}") from e
+                resp = self.client.post("/select/logsql/query", data={"query": logsql})
+            except httpx.TransportError as e:
+                if last:
+                    msg = f"{self.client.base_url}: {e}"
+                    raise VictoriaLogsError(msg) from e
+            else:
+                if resp.is_success:
+                    return [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+                if resp.status_code < SERVER_ERROR or last:
+                    msg = f"HTTP {resp.status_code} for {logsql!r}: {resp.text[:500]}"
+                    raise VictoriaLogsError(msg)
             time.sleep(2**attempt)
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
+            attempt += 1

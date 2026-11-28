@@ -10,7 +10,11 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"
-dependencies = ["PyYAML>=6"]
+dependencies = [
+    "httpx>=0.29.0",
+    "ollama>=0.6.3",
+    "PyYAML>=6",
+]
 keywords = ["victorialogs", "logs", "anomaly-detection", "ollama", "ntfy", "homelab"]
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -34,4 +38,24 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "BLE"]
+select = ["ALL"]
+ignore = [
+  # Conflict with `ruff format`, see
+  # https://docs.astral.sh/ruff/formatter/#conflicting-lint-rules
+  "COM812",
+  # Mutually exclusive docstring styles: D211 and D212 are used instead.
+  "D203",
+  "D213",
+]
+
+# Used on purpose in the report: multiplication sign, ellipsis, arrow.
+allowed-confusables = ["×", "…", "→"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+  "S101",     # pytest is built on assert
+  "PLR2004",  # expected values in tests are literals by nature
+  "INP001",   # tests/ is not a package; conftest.py is found by pytest
+  "S105",     # dummy credentials in test configs
+  "S106",
+]

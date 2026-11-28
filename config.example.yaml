@@ -132,6 +132,7 @@ notify:
     # click: https://grafana.example.com/   # opened when tapping the notification
     # tags: [mag]
     # title: vlogdigest
+    # timeout: 30
     # ca_file: /etc/vlogdigest/ca.pem
 
   # E-mail with the full report as plain text (Markdown).

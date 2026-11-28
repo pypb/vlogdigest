@@ -1,3 +1,5 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """The three check types.
 
 volume     Log lines per group (e.g. per host) in the window, compared with
@@ -16,19 +18,33 @@ import logging
 import math
 import statistics
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
-from .config import CheckConfig, Config
 from .normalize import normalize
-from .vlogs import VictoriaLogs, stats_query
+from .vlogs import stats_query, time_filter
+
+if TYPE_CHECKING:
+    from .config import CheckConfig, Config
 
 log = logging.getLogger(__name__)
 
-Key = tuple[str, ...]
+type Key = tuple[str, ...]
+
+VOLUME_ORDER = {"silent": 0, "new_group": 1, "spike": 2, "drop": 3}
+
+
+class LogQuerier(Protocol):
+    """Anything that runs LogsQL queries, like ``vlogs.VictoriaLogs``."""
+
+    def query(self, logsql: str) -> list[dict[str, Any]]:
+        """Run a query and return its rows."""
+        ...
 
 
 @dataclass
 class Finding:
+    """One thing a check flagged."""
+
     kind: str  # spike, drop, silent, new_group, over_threshold, new_pattern, pattern_spike
     key: dict[str, str]
     current: int
@@ -38,6 +54,7 @@ class Finding:
 
     @property
     def ratio(self) -> float | None:
+        """Current count over the baseline mean; inf for something new."""
         if self.baseline_mean is None:
             return None
         if self.baseline_mean == 0:
@@ -46,14 +63,17 @@ class Finding:
 
     @property
     def zscore(self) -> float | None:
+        """Standard deviations from the baseline mean, if there is a spread."""
         if self.baseline_mean is None or not self.baseline_stdev:
             return None
         return (self.current - self.baseline_mean) / self.baseline_stdev
 
     def key_str(self) -> str:
+        """Return the group as ``field=value ...``."""
         return " ".join(f"{k}={v}" for k, v in self.key.items() if v) or "(all)"
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the finding as plain data, with rounded numbers."""
         d: dict[str, Any] = {"kind": self.kind, "key": self.key, "current": self.current}
         if self.baseline_mean is not None:
             d["baseline_mean"] = round(self.baseline_mean, 1)
@@ -72,6 +92,8 @@ class Finding:
 
 @dataclass
 class CheckResult:
+    """The outcome of one check."""
+
     check: CheckConfig
     findings: list[Finding] = field(default_factory=list)
     error: str | None = None
@@ -80,15 +102,20 @@ class CheckResult:
 
     @property
     def shown(self) -> list[Finding]:
+        """The findings to show, at most ``max_findings``."""
         return self.findings[: self.check.max_findings]
 
     @property
     def hidden(self) -> int:
+        """How many findings are not shown."""
         return max(0, len(self.findings) - self.check.max_findings)
 
 
 def _group(
-    rows: list[dict[str, Any]], check: CheckConfig, with_msg: bool = False
+    rows: list[dict[str, Any]],
+    check: CheckConfig,
+    *,
+    with_msg: bool = False,
 ) -> dict[Key, int]:
     """Sum the ``n`` column per (normalized) key."""
     out: dict[Key, int] = {}
@@ -113,20 +140,56 @@ def _ignored(check: CheckConfig, key: Key) -> bool:
     return any(r.search(text) for r in check.ignore_re)
 
 
+def classify_volume(check: CheckConfig, now: int, hist: list[int], *, complete: bool) -> str:
+    """Return the finding kind for a volume group, or "" for nothing to report.
+
+    ``complete`` is false when the current query hit its limit: then a
+    missing group may just be a small one, so silence can't be told apart.
+    """
+    mean = statistics.fmean(hist)
+    if now == 0 and mean > 0:
+        # Silent: logged in every baseline period, nothing now.
+        silent = complete and all(hist) and mean >= check.silent_min
+        return "silent" if silent else ""
+    if max(now, mean) < check.min_count:
+        return ""
+    if mean == 0:
+        return "new_group"
+    stdev = statistics.pstdev(hist)
+    ratio = now / mean
+    # pstdev is 0 when every baseline period had the same count; then any
+    # change counts as significant.
+    z = (now - mean) / stdev if stdev else math.copysign(math.inf, now - mean)
+    if ratio >= check.ratio and z >= check.zscore:
+        return "spike"
+    if ratio <= 1 / check.ratio and -z >= check.zscore:
+        return "drop"
+    return ""
+
+
+def _deviation(f: Finding) -> float:
+    r = f.ratio or 1.0
+    return abs(math.log(r)) if math.isfinite(r) and r > 0 else math.inf
+
+
 class Runner:
-    def __init__(self, cfg: Config, client: VictoriaLogs):
-        self.cfg = cfg
+    """Runs checks against VictoriaLogs."""
+
+    def __init__(self, cfg: Config, client: LogQuerier) -> None:
+        """Remember the time settings and the client."""
         self.client = client
         self.window = cfg.window_s
         self.period = cfg.baseline_period_s
         self.periods = cfg.baseline_periods
 
     def run(self, check: CheckConfig) -> CheckResult:
+        """Run one check; errors end up in the result, they are not raised."""
         res = CheckResult(check)
         try:
             fn = {"volume": self._volume, "threshold": self._threshold, "patterns": self._patterns}
             fn[check.type](check, res)
-        except Exception as e:  # noqa: BLE001 - one broken check must not stop the digest
+        except Exception as e:
+            # One broken check must not stop the digest.
             log.exception("check %s failed", check.name)
             res.error = f"{type(e).__name__}: {e}"
         return res
@@ -141,64 +204,49 @@ class Runner:
                 log.warning("check %s: %s", res.check.name, msg)
         return rows
 
-    def _key_dict(self, check: CheckConfig, key: Key) -> dict[str, str]:
+    @staticmethod
+    def _key_dict(check: CheckConfig, key: Key) -> dict[str, str]:
         return dict(zip(check.by, key, strict=True))
 
     # -- volume ----------------------------------------------------------
 
     def _volume(self, check: CheckConfig, res: CheckResult) -> None:
         def counts(offset: int) -> dict[Key, int]:
-            q = stats_query(self.window, offset, check.filter, check.by, check.pipes, check.limit)
+            q = stats_query(
+                time_filter(self.window, offset),
+                check.filter,
+                by=check.by,
+                pipes=check.pipes,
+                limit=check.limit,
+            )
             return _group(self._q(res, q, check.limit), check)
 
         current = counts(0)
-        # If the current query was cut off at the limit, a missing group may
-        # just be a small one, so silence can't be told apart.
-        current_complete = not res.warnings
+        complete = not res.warnings
         baseline = [counts(k * self.period) for k in range(1, self.periods + 1)]
 
-        keys = set(current).union(*baseline)
-        for key in keys:
+        for key in set(current).union(*baseline):
             if _ignored(check, key):
                 continue
             now = current.get(key, 0)
             hist = [b.get(key, 0) for b in baseline]
-            mean = statistics.fmean(hist)
-            stdev = statistics.pstdev(hist)
-            f = Finding("", self._key_dict(check, key), now, mean, stdev)
+            kind = classify_volume(check, now, hist, complete=complete)
+            if kind:
+                mean, stdev = statistics.fmean(hist), statistics.pstdev(hist)
+                res.findings.append(Finding(kind, self._key_dict(check, key), now, mean, stdev))
 
-            if now == 0 and mean > 0:
-                # Silent: logged in every baseline period, nothing now.
-                if current_complete and all(hist) and mean >= check.silent_min:
-                    f.kind = "silent"
-            elif max(now, mean) < check.min_count:
-                continue
-            elif mean == 0:
-                f.kind = "new_group"
-            else:
-                ratio = now / mean
-                # pstdev is 0 when every baseline period had the same count;
-                # then any change counts as significant.
-                z = (now - mean) / stdev if stdev else math.copysign(math.inf, now - mean)
-                if ratio >= check.ratio and z >= check.zscore:
-                    f.kind = "spike"
-                elif ratio <= 1 / check.ratio and -z >= check.zscore:
-                    f.kind = "drop"
-            if f.kind:
-                res.findings.append(f)
-
-        order = {"silent": 0, "new_group": 1, "spike": 2, "drop": 3}
-
-        def deviation(f: Finding) -> float:
-            r = f.ratio or 1.0
-            return abs(math.log(r)) if math.isfinite(r) and r > 0 else math.inf
-
-        res.findings.sort(key=lambda f: (order[f.kind], -deviation(f), -f.current))
+        res.findings.sort(key=lambda f: (VOLUME_ORDER[f.kind], -_deviation(f), -f.current))
 
     # -- threshold -------------------------------------------------------
 
     def _baseline_mean(
-        self, check: CheckConfig, res: CheckResult, by: list[str], pipes: str, with_msg: bool
+        self,
+        check: CheckConfig,
+        res: CheckResult,
+        by: list[str],
+        pipes: str,
+        *,
+        with_msg: bool,
     ) -> dict[Key, float]:
         """Mean count per window-sized slice of the baseline, in a single query.
 
@@ -207,22 +255,30 @@ class Runner:
         """
         span = self.period * self.periods
         limit = check.limit * 4
-        q = stats_query(span, self.window, check.filter, by, pipes, limit)
+        q = stats_query(
+            time_filter(span, self.window), check.filter, by=by, pipes=pipes, limit=limit
+        )
         totals = _group(self._q(res, q, limit), check, with_msg=with_msg)
         scale = self.window / span
         return {k: v * scale for k, v in totals.items()}
 
     def _threshold(self, check: CheckConfig, res: CheckResult) -> None:
-        q = stats_query(self.window, 0, check.filter, check.by, check.pipes, check.limit)
+        q = stats_query(
+            time_filter(self.window),
+            check.filter,
+            by=check.by,
+            pipes=check.pipes,
+            limit=check.limit,
+        )
         current = _group(self._q(res, q, check.limit), check)
         hits = {k: n for k, n in current.items() if n >= check.threshold and not _ignored(check, k)}
         if not hits:
             return
         base = self._baseline_mean(check, res, check.by, check.pipes, with_msg=False)
-        for key, n in hits.items():
-            res.findings.append(
-                Finding("over_threshold", self._key_dict(check, key), n, base.get(key, 0.0))
-            )
+        res.findings.extend(
+            Finding("over_threshold", self._key_dict(check, key), n, base.get(key, 0.0))
+            for key, n in hits.items()
+        )
         res.findings.sort(key=lambda f: -f.current)
 
     # -- patterns --------------------------------------------------------
@@ -230,7 +286,9 @@ class Runner:
     def _patterns(self, check: CheckConfig, res: CheckResult) -> None:
         pipes = f"{check.pipes} | collapse_nums".strip()
         by = [*check.by, "_msg"]
-        q = stats_query(self.window, 0, check.filter, by, pipes, check.limit)
+        q = stats_query(
+            time_filter(self.window), check.filter, by=by, pipes=pipes, limit=check.limit
+        )
         current = _group(self._q(res, q, check.limit), check, with_msg=True)
         base = self._baseline_mean(check, res, by, pipes, with_msg=True)
 
@@ -238,12 +296,13 @@ class Runner:
             if _ignored(check, key):
                 continue
             mean = base.get(key, 0.0)
-            f = Finding("", self._key_dict(check, key[:-1]), n, mean, message=key[-1])
+            kind = ""
             if mean == 0:
                 if n >= check.new_min_count:
-                    f.kind = "new_pattern"
+                    kind = "new_pattern"
             elif n >= check.min_count and n >= check.spike_ratio * mean:
-                f.kind = "pattern_spike"
-            if f.kind:
-                res.findings.append(f)
+                kind = "pattern_spike"
+            if kind:
+                key_dict = self._key_dict(check, key[:-1])
+                res.findings.append(Finding(kind, key_dict, n, mean, message=key[-1]))
         res.findings.sort(key=lambda f: (f.kind != "new_pattern", -f.current))

@@ -1,3 +1,5 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Replace IPs, e-mail addresses and custom patterns with stable placeholders.
 
 Used before findings are sent to an LLM. The same value always gets the same
@@ -8,7 +10,10 @@ and ``restore`` puts the real values back into the model's answer.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .config import JSON
 
 _BUILTIN = [
     ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
@@ -17,14 +22,19 @@ _BUILTIN = [
     # also covers MACs), so times like 12:34:56 stay readable.
     (
         "ip",
-        r"\b(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?"
-        r"|\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b",
+        (
+            r"\b(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?"
+            r"|\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b"
+        ),
     ),
 ]
 
 
 class Redactor:
-    def __init__(self, extra_patterns: list[str] | None = None):
+    """Replaces sensitive values with placeholders, and back."""
+
+    def __init__(self, extra_patterns: list[str] | None = None) -> None:
+        """Use the built-in rules plus ``extra_patterns`` (regexes)."""
         rules = list(_BUILTIN) + [("secret", p) for p in extra_patterns or []]
         self.rules = [(name, re.compile(p)) for name, p in rules]
         self.forward: dict[str, str] = {}
@@ -40,11 +50,13 @@ class Redactor:
         return self.forward[value]
 
     def text(self, s: str) -> str:
+        """Return ``s`` with every match replaced by its placeholder."""
         for kind, rx in self.rules:
             s = rx.sub(lambda m, k=kind: self._token(k, m.group(0)), s)
         return s
 
-    def obj(self, o: Any) -> Any:
+    def obj(self, o: JSON) -> JSON:
+        """Redact every string in a JSON-like structure."""
         if isinstance(o, str):
             return self.text(o)
         if isinstance(o, dict):
@@ -53,7 +65,8 @@ class Redactor:
             return [self.obj(v) for v in o]
         return o
 
-    def restore(self, o: Any) -> Any:
+    def restore(self, o: JSON) -> JSON:
+        """Put the original values back in place of the placeholders."""
         if isinstance(o, str):
             if not self.back:
                 return o

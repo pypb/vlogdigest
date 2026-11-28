@@ -1,22 +1,30 @@
+# Copyright 2026 The vlogdigest Authors
+# SPDX-License-Identifier: Apache-2.0
 """Render the digest as Markdown (full report and short notification) and JSON."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .checks import CheckResult, Finding
-from .config import Config
-from .llm import Assessment
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from .checks import CheckResult, Finding
+    from .config import Config
+    from .llm import Assessment
 
 SEV_RANK = {"info": 0, "warning": 1, "critical": 2}
 LLM_ICON = {"high": "🔴", "medium": "🟠", "low": "🟡"}
+# Counts from this size on are shown without decimals.
+WHOLE_FROM = 100
 
 
 @dataclass
 class Digest:
+    """Everything one run found, plus the LLM's assessment if any."""
+
     cfg: Config
     results: list[CheckResult]
     generated: datetime
@@ -25,19 +33,26 @@ class Digest:
 
     @property
     def flagged(self) -> list[CheckResult]:
+        """Checks with findings."""
         return [r for r in self.results if r.findings]
 
     @property
     def errors(self) -> list[CheckResult]:
+        """Checks that failed to run."""
         return [r for r in self.results if r.error]
 
     @property
     def quiet(self) -> bool:
+        """Whether there is nothing to report at all."""
         return not self.flagged and not self.errors
 
     @property
     def level(self) -> str:
-        """ok, low, medium or high: the LLM's verdict, else derived from the checks."""
+        """Overall level: ok, low, medium or high.
+
+        The LLM's verdict if there is one, else derived from the severity of
+        the checks with findings.
+        """
         if self.assessment:
             return self.assessment.overall
         if self.quiet:
@@ -47,9 +62,11 @@ class Digest:
 
     @property
     def finding_count(self) -> int:
+        """Total number of findings."""
         return sum(len(r.findings) for r in self.results)
 
     def title(self, prefix: str = "vlogdigest") -> str:
+        """Return the notification title, e.g. ``vlogdigest: 3 findings (high)``."""
         if self.quiet:
             return f"{prefix}: all quiet"
         n = self.finding_count
@@ -60,7 +77,7 @@ class Digest:
 
 
 def _num(x: float) -> str:
-    if x >= 100 or float(x).is_integer():
+    if x >= WHOLE_FROM or float(x).is_integer():
         return f"{x:,.0f}".replace(",", " ")
     return f"{x:.1f}"
 
@@ -70,6 +87,7 @@ def _code(s: str) -> str:
 
 
 def finding_line(f: Finding) -> str:
+    """Return one finding as a line of Markdown."""
     key = _code(f.key_str())
     mean = f.baseline_mean or 0.0
     if f.kind in ("spike", "drop"):
@@ -104,13 +122,16 @@ def _assessment_md(a: Assessment, heading: str) -> list[str]:
 
 
 def render_markdown(d: Digest) -> str:
+    """Return the full report."""
     cfg = d.cfg
     out = [
         f"# vlogdigest {d.generated:%Y-%m-%d %H:%M %Z}".rstrip(),
         "",
-        f"Window {cfg.window}, baseline {cfg.baseline_periods} × {cfg.baseline_period}. "
-        f"{d.finding_count} finding{'s' * (d.finding_count != 1)} in {len(d.flagged)} "
-        f"of {len(d.results)} checks.",
+        (
+            f"Window {cfg.window}, baseline {cfg.baseline_periods} × {cfg.baseline_period}. "
+            f"{d.finding_count} finding{'s' * (d.finding_count != 1)} in {len(d.flagged)} "
+            f"of {len(d.results)} checks."
+        ),
         "",
     ]
     if d.assessment:
@@ -142,7 +163,7 @@ def render_markdown(d: Digest) -> str:
 
 
 def render_short(d: Digest, max_bytes: int = 3800, per_check: int = 5) -> str:
-    """A compact version for push notifications (ntfy's limit is 4096 bytes)."""
+    """Return a compact version for push notifications (ntfy's limit is 4096 bytes)."""
     if d.quiet:
         return f"All {len(d.results)} checks quiet (window {d.cfg.window})."
     out: list[str] = []
@@ -166,6 +187,7 @@ def render_short(d: Digest, max_bytes: int = 3800, per_check: int = 5) -> str:
 
 
 def to_json(d: Digest) -> dict[str, Any]:
+    """Return the digest as plain data, as written to ``output.json``."""
     return {
         "generated": d.generated.isoformat(),
         "window": d.cfg.window,
