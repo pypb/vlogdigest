@@ -185,7 +185,11 @@ def test_email(
     assert msg["Subject"] == "vlogdigest: 1 finding (high)"
     assert msg["To"] == "me@example.com"
     assert msg["Importance"] == "high"
-    assert "## vol (critical)" in msg.get_content()
+    plain, html = msg.get_body(("plain",)), msg.get_body(("html",))
+    assert plain is not None
+    assert "## vol (critical)" in plain.get_content()
+    assert html is not None
+    assert "vol <span" in html.get_content()
 
 
 def test_email_config_errors(make_config: MakeConfig) -> None:
@@ -260,7 +264,9 @@ def test_all_channels_run_despite_failures(
         msg = "ntfy: down"
         raise notify.NotifyError(msg)
 
-    def fake_email(_cfg: EmailConfig, subject: str, _body: str, _level: str) -> None:
+    def fake_email(
+        _cfg: EmailConfig, subject: str, _body: str, _level: str, _html: str | None
+    ) -> None:
         sent.append(subject)
 
     monkeypatch.setattr(notify, "send_ntfy", ntfy_down)
@@ -279,7 +285,9 @@ def test_when_quiet(make_digest: MakeDigest, monkeypatch: pytest.MonkeyPatch) ->
     """'All quiet' is sent only with when_quiet on."""
     sent: list[str] = []
 
-    def fake_email(_cfg: EmailConfig, subject: str, _body: str, _level: str) -> None:
+    def fake_email(
+        _cfg: EmailConfig, subject: str, _body: str, _level: str, _html: str | None
+    ) -> None:
         sent.append(subject)
 
     monkeypatch.setattr(notify, "send_email", fake_email)

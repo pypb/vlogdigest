@@ -11,7 +11,7 @@ import pytest
 
 from vlogdigest import llm
 from vlogdigest.checks import CheckResult, Finding
-from vlogdigest.report import Digest, render_markdown, render_short, to_json
+from vlogdigest.report import Digest, render_html, render_markdown, render_short, to_json
 
 if TYPE_CHECKING:
     import ollama
@@ -132,3 +132,16 @@ def test_validate_repairs() -> None:
     assert out["items"][0]["severity"] == "medium"
     with pytest.raises(llm.LLMError, match="schema"):
         llm.validate_answer({"items": []})
+
+
+def test_render_html(make_config: MakeConfig) -> None:
+    """Log messages get their own line, and everything is escaped in HTML."""
+    cfg = make_config([{"name": "errs", "type": "patterns", "by": ["hostname"]}])
+    f = Finding("new_pattern", {"hostname": "ha1"}, 4, 0.0, message="<b>boom</b> at <N>")
+    d = Digest(cfg, [CheckResult(cfg.checks[0], [f])], datetime(2026, 1, 2, tzinfo=UTC))
+    md = render_markdown(d)
+    assert "- `hostname=ha1` new, 4×:  \n  `<b>boom</b> at <N>`" in md
+    html = render_html(d)
+    assert "<b>boom</b>" not in html
+    assert "&lt;b&gt;boom&lt;/b&gt; at " in html
+    assert "<b>ha1</b>" in html

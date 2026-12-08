@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from .report import render_markdown, render_short, to_json
+from .report import render_html, render_markdown, render_short, to_json
 from .tls import ssl_context
 
 if TYPE_CHECKING:
@@ -70,8 +70,18 @@ def send_ntfy(
     log.info("sent to ntfy topic %s", cfg.topic)
 
 
-def build_email(cfg: EmailConfig, subject: str, body: str, level: str) -> EmailMessage:
-    """Return the digest e-mail, flagged important when the level is high."""
+def build_email(
+    cfg: EmailConfig,
+    subject: str,
+    body: str,
+    level: str,
+    html: str | None = None,
+) -> EmailMessage:
+    """Return the digest e-mail, flagged important when the level is high.
+
+    ``body`` is the plain-text part; with ``html`` the mail also gets an
+    HTML part, which mail clients show instead.
+    """
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = cfg.sender
@@ -84,12 +94,20 @@ def build_email(cfg: EmailConfig, subject: str, body: str, level: str) -> EmailM
         msg["X-Priority"] = "2"
         msg["Importance"] = "high"
     msg.set_content(body)  # the Markdown report reads fine as plain text
+    if html is not None:
+        msg.add_alternative(html, subtype="html")
     return msg
 
 
-def send_email(cfg: EmailConfig, subject: str, body: str, level: str) -> None:
+def send_email(
+    cfg: EmailConfig,
+    subject: str,
+    body: str,
+    level: str,
+    html: str | None = None,
+) -> None:
     """Send the digest e-mail over SMTP."""
-    msg = build_email(cfg, subject, body, level)
+    msg = build_email(cfg, subject, body, level, html)
     ctx = ssl_context(cfg.ca_file, verify=cfg.verify_tls)
     try:
         if cfg.security == "ssl":
@@ -167,7 +185,15 @@ def dispatch(cfg: NotifyConfig, d: Digest) -> list[str]:
         sends.append(lambda: send_ntfy(n, d.title(n.title), render_short(d), d.level))
     if cfg.email:
         e = cfg.email
-        sends.append(lambda: send_email(e, d.title(e.subject), render_markdown(d), d.level))
+        sends.append(
+            lambda: send_email(
+                e,
+                d.title(e.subject),
+                render_markdown(d),
+                d.level,
+                render_html(d),
+            ),
+        )
     if cfg.script:
         s = cfg.script
         sends.append(lambda: run_script(s, d, d.title()))

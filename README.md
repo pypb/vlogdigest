@@ -135,8 +135,9 @@ printed to stdout.
 
 - **ntfy**: the short version as a Markdown push notification, with
   priority from the overall level.
-- **email**: the full report as plain text over SMTP (`starttls`, `ssl` or
-  `none`), marked important when the level is high.
+- **email**: the full report over SMTP (`starttls`, `ssl` or `none`), as
+  HTML with the Markdown as the plain-text alternative, marked important
+  when the level is high.
 - **script**: runs a command of your choice, with the digest as JSON on
   stdin and `VLOGDIGEST_TITLE`, `VLOGDIGEST_LEVEL`, `VLOGDIGEST_FINDINGS`
   and `VLOGDIGEST_QUIET` in the environment. Use it for Slack, Matrix,

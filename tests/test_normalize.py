@@ -27,3 +27,22 @@ def test_truncation() -> None:
     out = normalize("x" * 500, max_len=50)
     assert len(out) == 50
     assert out.endswith("…")
+
+
+def test_collapsed_ansi_and_control_chars() -> None:
+    """Colour codes after collapse_nums, bare ones and other control characters go."""
+    assert normalize("\x1b[<N>;<N>mERR\x1b[<N>m boom") == "ERR boom"
+    assert normalize("[<N>merror[<N>m: z<N>m: failed") == "error: z<N>m: failed"
+    assert normalize("a\x07b\x00c") == "a b c"
+    assert normalize("list [1, 2] kept") == "list [<N>, <N>] kept"
+
+
+def test_leading_timestamps() -> None:
+    """A date and time at the start of the line is dropped."""
+    assert (
+        normalize("\x1b[<N>m2026-12-07 10:11:12.123+01:00 ERROR (MainThread) boom")
+        == "ERROR (MainThread) boom"
+    )
+    assert normalize("[2026-12-07 10:11:12] error: x") == "error: x"
+    assert normalize("2026/12/07 10:11:12 mailer.go:1 [E] x") == "mailer.go:<N> [E] x"
+    assert normalize("retry at 2026-12-07 10:11:12") == "retry at <N>-<N>-<N> <N>:<N>:<N>"
