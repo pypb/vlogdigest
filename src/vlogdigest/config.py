@@ -26,7 +26,7 @@ type JSON = dict[str, JSON] | list[JSON] | str | int | float | bool | None
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
-CHECK_TYPES = ("volume", "threshold", "patterns")
+CHECK_TYPES = ("volume", "threshold", "patterns", "summary")
 SEVERITIES = ("info", "warning", "critical")
 EMAIL_SECURITY = ("starttls", "ssl", "none")
 DEFAULT_SMTP_PORT = {"ssl": 465, "starttls": 587, "none": 25}
@@ -42,6 +42,8 @@ TOP_LEVEL_KEYS = {
     "output",
 }
 WINDOW_ENDS = ("now", "midnight")
+DEFAULT_SAMPLES = 3
+MAX_SAMPLES = 20
 
 
 class ConfigError(Exception):
@@ -89,10 +91,15 @@ class VictoriaLogsConfig:
     timeout: float = 60.0
     ca_file: str = ""
     verify_tls: bool = True
+    # The web UI (vmui), e.g. https://victorialogs.example.com/select/vmui,
+    # for links to each finding's lines. Empty: no links.
+    ui_url: str = ""
 
     def __post_init__(self) -> None:
-        """Validate the CA file."""
+        """Validate the CA file and the UI URL."""
         _check_ca("victorialogs", self.ca_file)
+        if self.ui_url and not self.ui_url.startswith(("http://", "https://")):
+            _fail("victorialogs.ui_url must start with http:// or https://")
 
 
 @dataclass
@@ -112,6 +119,9 @@ class CheckConfig:
     ignore: list[str] = field(default_factory=list)
     max_findings: int = 20
     limit: int = 5000
+    # Example lines per finding; default 3 for threshold and patterns checks,
+    # 0 for volume and summary checks.
+    samples: int | None = None
     # volume
     min_count: int = 0
     ratio: float = 3.0
@@ -123,6 +133,13 @@ class CheckConfig:
     new_min_count: int = 1
     spike_ratio: float = 5.0
     ignore_re: list[re.Pattern[str]] = field(init=False, repr=False)
+
+    @property
+    def sample_count(self) -> int:
+        """How many example lines to show per finding."""
+        if self.samples is not None:
+            return self.samples
+        return DEFAULT_SAMPLES if self.type in ("threshold", "patterns") else 0
 
     def __post_init__(self) -> None:
         """Coerce and validate the fields."""
@@ -152,6 +169,11 @@ class CheckConfig:
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 _fail(f"check {self.name}: {name} must be a whole number >= 1")
+        v = self.samples
+        if v is not None and (
+            isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_SAMPLES
+        ):
+            _fail(f"check {self.name}: samples must be a whole number from 0 to {MAX_SAMPLES}")
 
     def _check_choices(self) -> None:
         if self.type not in CHECK_TYPES:

@@ -14,6 +14,8 @@ victorialogs:
   # turns verification off.
   # ca_file: /etc/vlogdigest/ca.pem
   # verify_tls: true
+  # The web UI (vmui), for links to each finding's lines in the report.
+  # ui_url: https://victorialogs.example.com/select/vmui
 
 # The window that is analysed, compared with the same window in each of the
 # previous `periods` baseline periods (here: today vs the last 7 days).
@@ -54,6 +56,7 @@ checks:
     normalize_fields: [unit]
     threshold: 5
     severity: critical
+    samples: 3          # example lines per finding: the earliest and the latest
 
   - name: failed-units
     type: threshold
@@ -97,8 +100,38 @@ checks:
     ignore:             # regexes matched against "field=value ... message"
       - 'Interface "veth<N>" not found'
 
+  # summary: lines matching a filter per group, all listed as a table (not
+  # flagged). Rows not seen in the baseline are marked new; those also go
+  # into the push notification. Here: successful logins per host, service,
+  # user and source, one extract per log format. Add your own.
+  - name: logins
+    type: summary
+    description: Successful logins per host, service, user and source.
+    filter: >-
+      "Accepted publickey" or "Accepted password" or "Accepted keyboard-interactive"
+      or "successful auth for user" or "Successful login for user"
+      or "logged in successfully" or "logged in from"
+      or "Web login successful" or action:login
+    pipes: >-
+      | extract_regexp if ("Accepted") "Accepted [^ ]+ for (?P<user>[^ ]+) from (?P<src_ip>[^ ]+)"
+      | format if ("Accepted") "ssh" as service
+      | extract_regexp if ("successful auth for user") "for user .(?P<user>[^']+)"
+      | format if ("successful auth for user") "proxmox" as service
+      | extract_regexp if ("Successful login for user") "for user .(?P<user>[^']+). from: (?P<src_ip>[^ ]+)"
+      | format if ("Successful login for user") "opnsense" as service
+      | extract_regexp if ("logged in successfully") "User \\[(?P<user>[^]]+)\\] from \\[(?P<src_ip>[^]]+)\\] logged in successfully via \\[(?P<service>[^]]+)\\]"
+      | extract_regexp if ("logged in from") "^(?P<user>[^ ]+) logged in from (?P<src_ip>[^ ]+) via (?P<service>[^ ]+)"
+      | format if ("Web login successful") "argocd" as service
+      | format if (action:login) "authentik" as service
+      | format if (action:login) "<user.username>" as user
+      | format if (action:login) "<client_ip>" as src_ip
+    by: [hostname, service, user, src_ip]
+    ignore: ['user=(ansible|backup) ']   # automation accounts, made up
+    max_findings: 50
+
 # Optional triage by an LLM served by Ollama. It only sees the findings above
-# (a few KB of JSON), never raw logs. If it fails, the digest is sent anyway.
+# (a few KB of JSON) with at most two short example lines each, and the
+# summary rows. If it fails, the digest is sent anyway.
 llm:
   enabled: false
   url: http://localhost:11434

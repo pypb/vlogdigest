@@ -47,20 +47,23 @@ def time_filter(window_s: int, offset_s: int = 0, *, end: datetime | None = None
     return f"_time:[{start:%Y-%m-%dT%H:%M:%SZ}, {stop:%Y-%m-%dT%H:%M:%SZ})"
 
 
-def stats_query(
+def stats_query(  # noqa: PLR0913 (all but two are keyword-only)
     time_range: str,
     flt: str,
     *,
     by: list[str],
     pipes: str = "",
     limit: int = 0,
+    extra: str = "",
 ) -> str:
-    """Build ``<time_range> (<filter>) <pipes> | stats by (...) count() n``."""
+    """Build ``<time_range> (<filter>) <pipes> | stats by (...) count() n[, <extra>]``."""
     q = f"{time_range} ({flt.strip() or '*'})"
     if pipes:
         q += f" {pipes.strip()}"
     by_clause = f"by ({', '.join(by)}) " if by else ""
     q += f" | stats {by_clause}count() n"
+    if extra:
+        q += f", {extra}"
     if limit:
         q += f" | sort by (n desc) | limit {limit}"
     return q

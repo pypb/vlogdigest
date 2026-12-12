@@ -51,10 +51,18 @@ are computed by vlogdigest itself and are there with or without an LLM.
    - **patterns**: matching lines (e.g. error level) grouped by message,
      with numbers, hex ids and UUIDs collapsed. Flags *new patterns* that
      are not in the baseline, and patterns far more frequent than usual.
-3. Optionally, the findings (a few KB of JSON, never raw logs) go to an LLM
-   through Ollama's `/api/chat` with a JSON schema. It groups related
-   findings, ranks them, filters noise and suggests next steps.
-4. The result goes to every configured channel (ntfy, e-mail, a script),
+   - **summary**: matching lines per group, all listed as a table instead
+     of flagged, with rows not seen in the baseline marked *new*. Good for
+     successful logins per user and source.
+3. Each finding (and summary row) gets the times of its first and last
+   line, and with `victorialogs.ui_url` set, a link that opens exactly its
+   lines in the VictoriaLogs web UI. Threshold and patterns findings also
+   show a few example lines: the earliest and the latest.
+4. Optionally, the findings (a few KB of JSON, with at most two short
+   example lines each) go to an LLM through Ollama's `/api/chat` with a
+   JSON schema. It groups related findings, ranks them, filters noise and
+   suggests next steps.
+5. The result goes to every configured channel (ntfy, e-mail, a script),
    and optionally to Markdown and JSON files. If the LLM fails, the digest
    is sent without its assessment. With
    `when_quiet: true` (the default) you also get an "all quiet" message,
@@ -185,17 +193,47 @@ the `keyUsage` extension, which older home-made CAs sometimes lack.
 | `ignore` | all | regexes matched against `field=value … message` |
 | `severity` | all | `info`, `warning` or `critical`; sets the priority without an LLM |
 | `description` | all | shown in the report and given to the LLM |
-| `max_findings` | all | findings shown per check (default 20) |
+| `max_findings` | all | findings (or summary rows) shown per check (default 20) |
+| `samples` | all | example lines per finding: the earliest and the latest (default 3 for threshold and patterns, else 0) |
 | `limit` | all | maximum groups per query (default 5000) |
 | `min_count`, `ratio`, `zscore`, `silent_min` | volume | see the example config |
 | `threshold` | threshold | flag groups with at least this many lines |
 | `new_min_count`, `min_count`, `spike_ratio` | patterns | see the example config |
 
+## Links and example lines
+
+Set `victorialogs.ui_url` to the web UI (vmui), e.g.
+`https://victorialogs.example.com/select/vmui`, and each finding links to
+its lines over the window (volume findings: the window and the baseline
+period before it). The link's query is the check's filter and pipes plus
+an exact filter on the group, without a time filter, so you can widen the
+time range in the UI to see what came before. For a pattern it filters on
+the collapsed message, and for normalized fields on all the raw values
+behind the group:
+
+```
+("Failed password" or "Invalid user") | extract "from <src_ip> "
+  | filter hostname:="web1" unit:in("session-12.scope", "session-345.scope") src_ip:="192.0.2.7"
+```
+
+## Login summaries
+
+There is no single log format for a successful login, but most programs
+log one line per login with the user and the source address. A `summary`
+check with one conditional `extract_regexp` per format collects them in
+one table: see `logins` in the example config, which covers OpenSSH,
+Proxmox VE, OPNsense, Synology DSM, MikroTik RouterOS, Argo CD and
+authentik (whose JSON events carry `user.username` and `client_ip`). Add a
+line for each program you run. Some programs don't log successful logins
+at all (Home Assistant, Grafana with an OAuth proxy): for those behind an
+identity provider, its login events are the next best thing.
+
 ## LLM notes
 
 - vlogdigest talks to Ollama through the official
   [`ollama`](https://pypi.org/project/ollama/) client library.
-- The model sees only the findings, so 8–20B local models do a good job.
+- The model sees only the findings, with at most two example lines of 300
+  characters each, and the summary rows, so 8–20B local models do a good job.
   `gpt-oss:20b` (fits in 16 GB VRAM) works well; `qwen3:8b` is a fair
   fallback. Models are tried in order: `model`, then `fallback_models`.
 - Use `llm.context` to describe your environment ("backup1 only runs at

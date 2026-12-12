@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Triage of the findings by an LLM served by Ollama.
 
-The model only sees the findings computed by the checks, never raw logs, and
-answers with JSON in a fixed schema (Ollama structured outputs).
+The model sees the findings computed by the checks, with a couple of example
+lines each, and the rows of summary checks; it answers with JSON in a fixed
+schema (Ollama structured outputs). With ``redact`` on, addresses, e-mails
+and the like are replaced by placeholders first, in the example lines too.
 """
 
 from __future__ import annotations
@@ -21,12 +23,16 @@ from .redact import Redactor
 from .tls import ssl_context
 
 if TYPE_CHECKING:
-    from .checks import CheckResult
+    from .checks import CheckResult, Finding
     from .config import JSON, Config, LLMConfig
 
 log = logging.getLogger(__name__)
 
 LEVELS = ("ok", "low", "medium", "high")
+# Example lines per finding for the model, and their length: enough to see
+# what happened without filling the context.
+LLM_SAMPLES = 2
+LLM_SAMPLE_LEN = 300
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -67,7 +73,14 @@ Finding kinds:
 - new_pattern: an error message pattern not seen in the baseline
 - pattern_spike: a known error pattern much more frequent than usual
 Numbers and ids in messages are replaced by <N>. Values like <ip-1> are \
-redacted placeholders; refer to them as they are.
+redacted placeholders; refer to them as they are. A finding may carry \
+"first" and "last" (when its lines were logged) and "samples", a few of its \
+actual log lines: use them to tell what happened.
+
+"summaries" lists informational rows, such as successful logins per user \
+and source. They are not problems by themselves; a row with "new": true \
+was not seen in the baseline. Mention a row only if it looks unexpected \
+(e.g. a login from an unusual source), as a low or medium item.
 
 Rules:
 - Only use the data given. Do not invent hosts, services or events.
@@ -108,11 +121,42 @@ class LLMError(Exception):
     """The LLM triage failed."""
 
 
+def _llm_finding(f: Finding) -> dict[str, Any]:
+    """Return a finding for the model: no link, and at most a few short samples."""
+    d = f.to_dict()
+    d.pop("link", None)
+    if f.samples:
+        d["samples"] = [
+            {"_time": s["_time"], "_msg": s["_msg"][:LLM_SAMPLE_LEN]}
+            for s in f.samples[-LLM_SAMPLES:]
+        ]
+    return d
+
+
+def _llm_summary(r: CheckResult) -> dict[str, Any]:
+    s: dict[str, Any] = {"name": r.check.name}
+    if r.check.description:
+        s["description"] = r.check.description
+    if r.error:
+        s["error"] = r.error
+    s["rows"] = [
+        {"key": row.key, "count": row.current, **({"new": True} if row.is_new else {})}
+        for row in r.shown_rows
+    ]
+    if r.hidden_rows:
+        s["more_rows_not_shown"] = r.hidden_rows
+    return s
+
+
 def build_input(cfg: Config, results: list[CheckResult]) -> dict[str, Any]:
     """Return the findings as the JSON document the model gets."""
     checks = []
     quiet = []
+    summaries = []
     for r in results:
+        if r.check.type == "summary":
+            summaries.append(_llm_summary(r))
+            continue
         if not r.findings and not r.error:
             quiet.append(r.check.name)
             continue
@@ -127,11 +171,13 @@ def build_input(cfg: Config, results: list[CheckResult]) -> dict[str, Any]:
             c["error"] = r.error
         if r.warnings:
             c["warnings"] = r.warnings
-        c["findings"] = [f.to_dict() for f in r.shown]
+        c["findings"] = [_llm_finding(f) for f in r.shown]
         if r.hidden:
             c["more_findings_not_shown"] = r.hidden
         checks.append(c)
     data: dict[str, Any] = {"checks": checks, "checks_without_findings": quiet}
+    if summaries:
+        data["summaries"] = summaries
     if cfg.llm.context.strip():
         data["environment"] = cfg.llm.context.strip()
     return data

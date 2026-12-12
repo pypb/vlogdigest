@@ -102,9 +102,12 @@ def test_runner_uses_absolute_ranges(make_config: MakeConfig) -> None:
         "_time:[2026-11-26T23:00:00Z, 2026-11-27T23:00:00Z)",
         "_time:[2026-11-25T23:00:00Z, 2026-11-26T23:00:00Z)",
         "_time:[2026-11-24T23:00:00Z, 2026-11-25T23:00:00Z)",
-        # threshold: yesterday, then the two baseline days in one query
+        # threshold: yesterday, then the two baseline days in one query,
+        # then the finding's latest and earliest example lines from yesterday
         "_time:[2026-11-26T23:00:00Z, 2026-11-27T23:00:00Z)",
         "_time:[2026-11-24T23:00:00Z, 2026-11-26T23:00:00Z)",
+        "_time:[2026-11-26T23:00:00Z, 2026-11-27T23:00:00Z)",
+        "_time:[2026-11-26T23:00:00Z, 2026-11-27T23:00:00Z)",
     ]
 
 
