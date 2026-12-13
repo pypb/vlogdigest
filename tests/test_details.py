@@ -223,16 +223,19 @@ def test_summary_rows(make_config: MakeConfig) -> None:
     assert digest.quiet_checks == []
     md = render_markdown(digest)
     assert "| user | src_ip | count | when |  |" in md
-    assert "| bob | 198.51.100.9 | 1 | 23:59:00 | **new** [logs](" in md
-    assert "| alice | 192.0.2.1 | 5 | 06:00:00 | [logs](" in md
+    assert "| bob | 198.51.100.9 | 1 | 23:59 | **new** [logs](" in md
+    assert "| alice | 192.0.2.1 | 5 | 06:00 | [logs](" in md
     assert "deploy" not in md
     # New rows go out even when the digest is otherwise quiet.
     short = render_short(digest)
     assert short.startswith("All 0 checks quiet")
     assert "**logins**: 1 new\n- `user=bob src_ip=198.51.100.9`: 1" in short
     html = render_html(digest)
-    assert ">bob</td>" in html
+    # A list, not a table: a wide table shrinks the whole mail on a phone.
+    assert "<table" not in html
+    assert "<b>bob</b> · 198.51.100.9" in html
     assert ">new</span>" in html
+    assert 'href="#check-logins"' in html
     assert to_json(digest)["checks"][0]["rows"][0]["key"]["user"] == "bob"
     data = build_input(cfg, [res])
     assert data["summaries"][0]["rows"][0] == {
@@ -267,10 +270,10 @@ def test_report_shows_details(make_config: MakeConfig) -> None:
     digest = Digest(cfg, [res], END, window_end=END)
     md = render_markdown(digest)
     # Times are local (CET is UTC+1), without the date in a one-day window.
-    assert "`: 6 (usually 0) · 08:30:00–11:15:00 · [logs](https://logs.example.com/" in md
+    assert "`: 6 (usually 0) · 08:30–11:15 · [logs](https://logs.example.com/" in md
     assert "  08:30:00  Invalid user test from 192.0.2.7" in md
     html = render_html(digest)
-    assert "Show in VictoriaLogs ↗</a>" in html
+    assert "logs ↗</a>" in html
     assert "&lt;script&gt;" in html
     assert "<script>" not in html
     data = build_input(cfg, [res])
@@ -326,10 +329,10 @@ def test_bad_samples(make_config: MakeConfig, check: dict[str, JSON], msg: str) 
 
 
 def test_sample_defaults_and_ui_url(make_config: MakeConfig) -> None:
-    """Threshold and patterns checks show 3 lines by default, others none."""
+    """Threshold and patterns checks show 2 lines by default, others none."""
     cfg = make_config(
         [{"name": t, "type": t} for t in ("volume", "threshold", "patterns", "summary")],
     )
-    assert [c.sample_count for c in cfg.checks] == [0, 3, 3, 0]
+    assert [c.sample_count for c in cfg.checks] == [0, 2, 2, 0]
     with pytest.raises(ConfigError, match="ui_url"):
         make_config([], victorialogs={"url": "http://vl", "ui_url": "logs.example.com"})

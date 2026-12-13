@@ -51,8 +51,8 @@ are computed by vlogdigest itself and are there with or without an LLM.
    - **patterns**: matching lines (e.g. error level) grouped by message,
      with numbers, hex ids and UUIDs collapsed. Flags *new patterns* that
      are not in the baseline, and patterns far more frequent than usual.
-   - **summary**: matching lines per group, all listed as a table instead
-     of flagged, with rows not seen in the baseline marked *new*. Good for
+   - **summary**: matching lines per group, all listed instead of
+     flagged, with rows not seen in the baseline marked *new*. Good for
      successful logins per user and source.
 3. Each finding (and summary row) gets the times of its first and last
    line, and with `victorialogs.ui_url` set, a link that opens exactly its
@@ -194,7 +194,7 @@ the `keyUsage` extension, which older home-made CAs sometimes lack.
 | `severity` | all | `info`, `warning` or `critical`; sets the priority without an LLM |
 | `description` | all | shown in the report and given to the LLM |
 | `max_findings` | all | findings (or summary rows) shown per check (default 20) |
-| `samples` | all | example lines per finding: the earliest and the latest (default 3 for threshold and patterns, else 0) |
+| `samples` | all | example lines per finding: the earliest and the latest (default 2 for threshold and patterns, else 0) |
 | `limit` | all | maximum groups per query (default 5000) |
 | `min_count`, `ratio`, `zscore`, `silent_min` | volume | see the example config |
 | `threshold` | threshold | flag groups with at least this many lines |
@@ -216,12 +216,19 @@ behind the group:
   | filter hostname:="web1" unit:in("session-12.scope", "session-345.scope") src_ip:="192.0.2.7"
 ```
 
+The report shows a threshold finding's earliest and latest lines (lines
+that say the same thing show once), and a pattern finding's latest line in
+place of the pattern. Findings with the same group share one item, and the
+most severe checks come first, after a line that links to each section.
+The HTML mail has no tables and lets long values wrap, so it reads on a
+phone.
+
 ## Login summaries
 
 There is no single log format for a successful login, but most programs
 log one line per login with the user and the source address. A `summary`
 check with one conditional `extract_regexp` per format collects them in
-one table: see `logins` in the example config, which covers OpenSSH,
+one list: see `logins` in the example config, which covers OpenSSH,
 Proxmox VE, OPNsense, Synology DSM, MikroTik RouterOS, Argo CD and
 authentik (whose JSON events carry `user.username` and `client_ip`). Add a
 line for each program you run. Some programs don't log successful logins

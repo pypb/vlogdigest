@@ -56,7 +56,7 @@ checks:
     normalize_fields: [unit]
     threshold: 5
     severity: critical
-    samples: 3          # example lines per finding: the earliest and the latest
+    samples: 2          # example lines per finding: the earliest and the latest
 
   - name: failed-units
     type: threshold
@@ -100,7 +100,7 @@ checks:
     ignore:             # regexes matched against "field=value ... message"
       - 'Interface "veth<N>" not found'
 
-  # summary: lines matching a filter per group, all listed as a table (not
+  # summary: lines matching a filter per group, all listed (not
   # flagged). Rows not seen in the baseline are marked new; those also go
   # into the push notification. Here: successful logins per host, service,
   # user and source, one extract per log format. Add your own.

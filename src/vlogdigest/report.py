@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING, Any
@@ -23,7 +24,9 @@ LLM_ICON = {"high": "🔴", "medium": "🟠", "low": "🟡"}
 # Counts from this size on are shown without decimals.
 WHOLE_FROM = 100
 # Example lines longer than this are cut in the report.
-SAMPLE_SHOW_LEN = 400
+SAMPLE_SHOW_LEN = 300
+# Terminal colours some apps (Home Assistant, Traefik) log.
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # A window of at most a day that ends at midnight is one date: times
 # without it are enough.
 ONE_DAY = 86400
@@ -65,23 +68,35 @@ class Digest:
             if r.check.type != "summary" and not (r.findings or r.error or r.warnings)
         ]
 
-    def when(self, t: datetime | str | None) -> str:
+    def when(self, t: datetime | str | None, *, seconds: bool = True) -> str:
         """Format a time in the configured zone, with the date unless the window is one day."""
         if isinstance(t, str):
             t = parse_time(t)
         if t is None:
             return ""
         local = t.astimezone(self.cfg.tz)
+        clock = "%H:%M:%S" if seconds else "%H:%M"
         if self.window_end is not None and self.cfg.window_s <= ONE_DAY:
-            return f"{local:%H:%M:%S}"
-        return f"{local:%m-%d %H:%M:%S}"
+            return local.strftime(clock)
+        return local.strftime(f"%m-%d {clock}")
 
     def span(self, f: Finding) -> str:
-        """Return when a finding's lines were logged: ``03:02:49–05:10:09``, or one time."""
-        first, last = self.when(f.first), self.when(f.last)
+        """Return when a finding's lines were logged: ``03:02–05:10``, or one time."""
+        first = self.when(f.first, seconds=False)
+        last = self.when(f.last, seconds=False)
         if not first:
             return last
         return first if first == last or not last else f"{first}–{last}"
+
+    @property
+    def reported(self) -> list[CheckResult]:
+        """The non-summary checks with something to say, the most severe first."""
+        shown = [
+            r
+            for r in self.results
+            if r.check.type != "summary" and (r.findings or r.error or r.warnings)
+        ]
+        return sorted(shown, key=lambda r: -SEV_RANK[r.check.severity])
 
     @property
     def errors(self) -> list[CheckResult]:
@@ -177,25 +192,53 @@ def finding_line(f: Finding) -> str:
     return head
 
 
+def shown_samples(f: Finding) -> list[dict[str, str]]:
+    """Return the example lines worth showing, oldest first.
+
+    A pattern finding shows only its latest line: that is the pattern with
+    real values, so it replaces the pattern rather than repeating it. Lines
+    that say the same as one already shown are left out.
+    """
+    samples = f.samples[-1:] if f.message else f.samples
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for s in samples:
+        msg = _clip(s.get("_msg", ""))
+        if msg and msg not in seen:
+            seen.add(msg)
+            out.append({"_time": s.get("_time", ""), "_msg": msg})
+    return out
+
+
+def _clip(msg: str) -> str:
+    msg = " ".join(ANSI_RE.sub("", msg).split())
+    if len(msg) > SAMPLE_SHOW_LEN:
+        msg = msg[: SAMPLE_SHOW_LEN - 1] + "…"
+    return msg
+
+
 def finding_md(d: Digest, f: Finding) -> list[str]:
     """Return a finding as a Markdown list item with its times, link and examples."""
-    head = finding_line(f)
+    samples = shown_samples(f)
+    if f.message and samples:
+        # The real line says what the pattern says, with the values.
+        key, what, _ = finding_parts(f)
+        head = f"{_code(key)} {what}" if key else what
+    else:
+        head = finding_line(f)
     meta = [m for m in (d.span(f), f"[logs]({f.link})" if f.link else "") if m]
     if meta:
         head += " · " + " · ".join(meta)
     out = [f"- {head}"]
-    if f.samples:
+    if samples:
         out += ["", "  ```"]
-        out += [f"  {_sample_text(d, s)}" for s in f.samples]
+        out += [f"  {_sample_text(d, s)}" for s in samples]
         out += ["  ```", ""]
     return out
 
 
 def _sample_text(d: Digest, sample: dict[str, str]) -> str:
-    msg = " ".join(sample.get("_msg", "").split())
-    if len(msg) > SAMPLE_SHOW_LEN:
-        msg = msg[: SAMPLE_SHOW_LEN - 1] + "…"
-    return f"{d.when(sample.get('_time', ''))}  {msg}".strip()
+    return f"{d.when(sample.get('_time', ''))}  {sample['_msg']}".strip()
 
 
 def _summary_columns(r: CheckResult) -> list[str]:
@@ -284,9 +327,7 @@ def render_markdown(d: Digest) -> str:
     elif d.llm_error:
         out += ["## Assessment", "", f"LLM triage failed: {d.llm_error}", ""]
 
-    for r in d.results:
-        if r.check.type == "summary" or not (r.findings or r.error or r.warnings):
-            continue
+    for r in d.reported:
         out += _check_md(d, r)
 
     for r in d.summaries:
@@ -301,15 +342,26 @@ def render_markdown(d: Digest) -> str:
 _FONT = "font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
 _MONO = "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
 _MUTED = "color:#6b7280"
+# Long values (URLs, IDs, MAC addresses) must wrap, or a phone shows the
+# whole mail as a narrow column next to one wide line.
+_WRAP = "overflow-wrap:anywhere;word-break:break-word"
 _SEV_COLOR = {"info": "#2563eb", "warning": "#d97706", "critical": "#dc2626"}
 _LEVEL_COLOR = {"high": "#dc2626", "medium": "#d97706", "low": "#ca8a04", "ok": "#16a34a"}
+_H2 = "font-size:17px;margin:22px 0 2px;padding-top:10px;border-top:1px solid #e5e7eb"
+_DESC = f"{_MUTED};font-size:13px;margin:0 0 8px"
+_ITEM = f"margin:0 0 10px;{_WRAP}"
 
 
 def _badge(text: str, color: str) -> str:
     return (
-        f'<span style="display:inline-block;padding:1px 7px;border-radius:9px;'
-        f'background:{color};color:#fff;font-size:12px;font-weight:600">{escape(text)}</span>'
+        f'<span style="display:inline-block;padding:0 6px;border-radius:9px;'
+        f"background:{color};color:#fff;font-size:11px;font-weight:600;"
+        f'vertical-align:middle">{escape(text)}</span>'
     )
+
+
+def _anchor(r: CheckResult) -> str:
+    return "check-" + "".join(c if c.isalnum() else "-" for c in r.check.name)
 
 
 def _key_html(key: str) -> str:
@@ -321,89 +373,112 @@ def _key_html(key: str) -> str:
             parts.append(f'<span style="{_MUTED}">{escape(field_)}=</span><b>{escape(value)}</b>')
         else:
             parts.append(escape(item))
-    return f'<span style="{_MONO};font-size:13px">{" ".join(parts)}</span>'
+    return f'<span style="{_MONO};font-size:13px;{_WRAP}">{" ".join(parts)}</span>'
 
 
 _BOX = (
-    f"{_MONO};font-size:12px;line-height:1.45;margin-top:4px;padding:6px 9px;"
-    "background:#f3f4f6;border-left:3px solid #d1d5db;white-space:pre-wrap;"
-    "word-break:break-word"
+    f"{_MONO};font-size:12px;line-height:1.4;margin-top:3px;padding:5px 8px;"
+    f"background:#f5f5f5;border-left:3px solid #d1d5db;white-space:pre-wrap;{_WRAP}"
 )
 _LINK = "color:#2563eb;text-decoration:none"
 
 
-def _link_html(url: str, text: str = "Show in VictoriaLogs ↗") -> str:
+def _link_html(url: str, text: str = "logs ↗") -> str:
     return f'<a href="{escape(url)}" style="{_LINK}">{escape(text)}</a>'
 
 
-def _finding_html(d: Digest, f: Finding) -> str:
-    key, what, message = finding_parts(f)
-    head = f"{_key_html(key)} &nbsp;{escape(what)}" if key else escape(what)
-    out = f'<li style="margin:0 0 12px">{head}'
+def _meta_html(d: Digest, f: Finding) -> str:
     meta = [escape(m) for m in (d.span(f),) if m]
     if f.link:
         meta.append(_link_html(f.link))
-    if meta:
-        out += f'<div style="{_MUTED};font-size:13px">{" &nbsp;·&nbsp; ".join(meta)}</div>'
-    if message:
-        # The patterns' placeholders are noise here: show them faintly.
+    if not meta:
+        return ""
+    return f'<span style="{_MUTED};font-size:12px;white-space:nowrap"> · {" · ".join(meta)}</span>'
+
+
+def by_key(findings: list[Finding]) -> list[list[Finding]]:
+    """Group findings with the same key, in the order each key first comes."""
+    groups: dict[str, list[Finding]] = {}
+    for f in findings:
+        groups.setdefault(f.key_str(), []).append(f)
+    return list(groups.values())
+
+
+def _group_html(d: Digest, group: list[Finding]) -> str:
+    """Show findings with one key as one item: the key once, then each finding."""
+    if len(group) == 1:
+        return _finding_html(d, group[0])
+    key, _, _ = finding_parts(group[0])
+    parts = [_finding_body(d, f, indent=True) for f in group]
+    return f'<li style="{_ITEM}">{_key_html(key)}{"".join(parts)}</li>'
+
+
+def _finding_html(d: Digest, f: Finding) -> str:
+    key, what, _ = finding_parts(f)
+    head = f"{_key_html(key)} {escape(what)}" if key else escape(what)
+    return f'<li style="{_ITEM}">{head}{_meta_html(d, f)}{_finding_body(d, f)}</li>'
+
+
+def _finding_body(d: Digest, f: Finding, *, indent: bool = False) -> str:
+    """Return the example lines (or the pattern); with indent, also what happened."""
+    _, what, message = finding_parts(f)
+    out = f'<div style="margin-top:4px">{escape(what)}{_meta_html(d, f)}</div>' if indent else ""
+    samples = shown_samples(f)
+    if message and not samples:
+        # No example line: the pattern is all there is. Its placeholders
+        # are noise here, so they show faintly.
         msg = escape(message).replace(
             "&lt;N&gt;",
             '<span style="color:#9ca3af">&lt;N&gt;</span>',
         )
         out += f'<div style="{_BOX}">{msg}</div>'
-    if f.samples:
-        lines = []
-        for sample in f.samples:
-            when = escape(d.when(sample.get("_time", "")))
-            msg = sample.get("_msg", "")
-            if len(msg) > SAMPLE_SHOW_LEN:
-                msg = msg[: SAMPLE_SHOW_LEN - 1] + "…"
-            lines.append(f'<span style="color:#6b7280">{when}</span>  {escape(msg)}')
-        out += f'<div style="{_BOX};background:#fafafa">{"<br>".join(lines)}</div>'
-    return out + "</li>"
+    if samples:
+        lines = [
+            f'<span style="{_MUTED}">{escape(d.when(s["_time"]))}</span> {escape(s["_msg"])}'
+            for s in samples
+        ]
+        out += f'<div style="{_BOX}">{"<br>".join(lines)}</div>'
+    return out
+
+
+def _heading_html(r: CheckResult, badge: str = "") -> list[str]:
+    out = [f'<h2 id="{_anchor(r)}" style="{_H2}">{escape(r.check.name)} {badge}</h2>']
+    if r.check.description:
+        out.append(f'<p style="{_DESC}">{escape(r.check.description.strip())}</p>')
+    if r.error:
+        out.append(f'<p style="color:#dc2626;{_WRAP}"><b>Check failed:</b> {escape(r.error)}</p>')
+    out += [f'<p style="color:#d97706;{_WRAP}"><i>Warning: {escape(w)}</i></p>' for w in r.warnings]
+    return out
 
 
 def _summary_html(d: Digest, r: CheckResult) -> list[str]:
-    out = [
-        (
-            f'<h2 style="font-size:18px;margin:28px 0 4px;padding-top:12px;'
-            f'border-top:1px solid #e5e7eb">{escape(r.check.name)}</h2>'
-        ),
-    ]
-    if r.check.description:
-        out.append(f'<p style="{_MUTED};margin:0 0 10px">{escape(r.check.description.strip())}</p>')
-    if r.error:
-        out.append(f'<p style="color:#dc2626"><b>Check failed:</b> {escape(r.error)}</p>')
-    out += [f'<p style="color:#d97706"><i>Warning: {escape(w)}</i></p>' for w in r.warnings]
+    """List a summary check's rows: one wrapping line each, no table.
+
+    A table as wide as its longest row makes phones shrink the whole mail.
+    """
+    out = _heading_html(r)
     if not r.rows:
         if not r.error:
             out.append(f'<p style="{_MUTED};margin:0">None in the window.</p>')
         return out
     cols = _summary_columns(r)
-    th = "text-align:left;padding:4px 10px 4px 0;border-bottom:1px solid #e5e7eb;font-weight:600"
-    td = "padding:3px 10px 3px 0;border-bottom:1px solid #f3f4f6;vertical-align:top"
-    out.append('<table style="border-collapse:collapse;font-size:13px">')
-    head = "".join(f'<th style="{th}">{escape(c)}</th>' for c in [*cols, "count", "when", ""])
-    out.append(f"<tr>{head}</tr>")
+    out.append(f'<p style="{_DESC}">{escape(" · ".join(cols))}</p>')
+    out.append('<ul style="padding-left:18px;margin:0">')
     for row in r.shown_rows:
-        cells = "".join(
-            f'<td style="{td};{_MONO}">{escape(row.key.get(c, "")) or "–"}</td>' for c in cols
+        values = " · ".join(
+            f"<b>{escape(v)}</b>" if c == cols[0] else escape(v)
+            for c in cols
+            for v in (row.key.get(c, "") or "–",)
         )
-        extra = []
-        if row.is_new:
-            extra.append(_badge("new", "#2563eb"))
-        if row.link:
-            extra.append(_link_html(row.link, "logs ↗"))
+        new = " " + _badge("new", "#2563eb") if row.is_new else ""
+        count = f'<span style="{_MUTED}"> ×{escape(_num(row.current))}</span>'
         out.append(
-            f"<tr>{cells}"
-            f'<td style="{td};text-align:right">{escape(_num(row.current))}</td>'
-            f'<td style="{td};{_MUTED};white-space:nowrap">{escape(d.span(row))}</td>'
-            f'<td style="{td};white-space:nowrap">{" ".join(extra)}</td></tr>'
+            f'<li style="margin:0 0 4px;{_WRAP}"><span style="{_MONO};font-size:13px">'
+            f"{values}</span>{count}{new}{_meta_html(d, row)}</li>"
         )
-    out.append("</table>")
+    out.append("</ul>")
     if r.hidden_rows:
-        out.append(f'<p style="{_MUTED}">… and {r.hidden_rows} more</p>')
+        out.append(f'<p style="{_MUTED};margin:4px 0 0">… and {r.hidden_rows} more</p>')
     return out
 
 
@@ -413,24 +488,47 @@ def _assessment_html(d: Digest) -> list[str]:
         if not d.llm_error:
             return []
         return [
-            "<h2>Assessment</h2>",
-            f"<p>LLM triage failed: {escape(d.llm_error)}</p>",
+            f'<h2 style="{_H2}">Assessment</h2>',
+            f'<p style="{_WRAP}">LLM triage failed: {escape(d.llm_error)}</p>',
         ]
-    model = f'<span style="{_MUTED};font-weight:normal;font-size:14px">({escape(a.model)})</span>'
+    model = f'<span style="{_MUTED};font-weight:normal;font-size:13px">({escape(a.model)})</span>'
     out = [
-        f'<h2 style="font-size:18px;margin:24px 0 8px">Assessment {model}</h2>',
-        f'<p style="margin:0 0 12px">{escape(a.summary)}</p>',
+        f'<h2 style="{_H2}">Assessment {model}</h2>',
+        f'<p style="margin:0 0 10px">{escape(a.summary)}</p>',
     ]
     if a.items:
-        out.append('<ul style="padding-left:20px;margin:0">')
+        out.append('<ul style="padding-left:18px;margin:0">')
         for it in a.items:
             icon = LLM_ICON.get(it["severity"], "")
             li = f"{icon} <b>{escape(it['title'])}</b>: {escape(it['detail'])}"
             if it["suggestion"]:
-                li += f'<div style="{_MUTED};margin-top:3px">→ {escape(it["suggestion"])}</div>'
-            out.append(f'<li style="margin:0 0 10px">{li}</li>')
+                li += f'<div style="{_MUTED};margin-top:2px">→ {escape(it["suggestion"])}</div>'
+            out.append(f'<li style="{_ITEM}">{li}</li>')
         out.append("</ul>")
     return out
+
+
+def _overview_html(d: Digest) -> list[str]:
+    """One line per section with its count, linking to it: a table of contents."""
+    items = []
+    for r in d.reported:
+        n = len(r.findings)
+        label = "failed" if r.error and not n else str(n)
+        color = _SEV_COLOR.get(r.check.severity, "#6b7280")
+        items.append(
+            f'<a href="#{_anchor(r)}" style="{_LINK}">{escape(r.check.name)}</a>'
+            f' <b style="color:{color}">{escape(label)}</b>'
+        )
+    for r in d.summaries:
+        new = sum(row.is_new for row in r.rows)
+        extra = f', <b style="color:#2563eb">{new} new</b>' if new else ""
+        items.append(
+            f'<a href="#{_anchor(r)}" style="{_LINK}">{escape(r.check.name)}</a>'
+            f' <span style="{_MUTED}">{len(r.rows)}</span>{extra}'
+        )
+    if not items:
+        return []
+    return [f'<p style="margin:0 0 4px;line-height:1.8">{" &nbsp;·&nbsp; ".join(items)}</p>']
 
 
 def render_html(d: Digest) -> str:
@@ -449,36 +547,24 @@ def render_html(d: Digest) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
         f"<title>{escape(title)}</title></head>",
         (
-            f'<body style="margin:0;padding:16px;{_FONT};font-size:14px;line-height:1.5;'
+            f'<body style="margin:0;padding:12px;{_FONT};font-size:14px;line-height:1.45;'
             f'color:#111827;background:#fff">'
         ),
-        '<div style="max-width:860px;margin:0 auto">',
+        '<div style="max-width:760px;margin:0 auto">',
         (
-            f'<h1 style="font-size:22px;margin:0 0 4px">{escape(title)} '
+            f'<h1 style="font-size:20px;margin:0 0 4px">{escape(title)} '
             f"{_badge(d.level, _LEVEL_COLOR.get(d.level, '#6b7280'))}</h1>"
         ),
-        f'<p style="{_MUTED};margin:0 0 8px">{escape(meta)}</p>',
+        f'<p style="{_DESC}">{escape(meta)}</p>',
+        *_overview_html(d),
         *_assessment_html(d),
     ]
-    for r in d.results:
-        if r.check.type == "summary" or not (r.findings or r.error or r.warnings):
-            continue
+    for r in d.reported:
         sev = r.check.severity
-        out.append(
-            f'<h2 style="font-size:18px;margin:28px 0 4px;padding-top:12px;'
-            f'border-top:1px solid #e5e7eb">{escape(r.check.name)} '
-            f"{_badge(sev, _SEV_COLOR.get(sev, '#6b7280'))}</h2>",
-        )
-        if r.check.description:
-            out.append(
-                f'<p style="{_MUTED};margin:0 0 10px">{escape(r.check.description.strip())}</p>'
-            )
-        if r.error:
-            out.append(f'<p style="color:#dc2626"><b>Check failed:</b> {escape(r.error)}</p>')
-        out += [f'<p style="color:#d97706"><i>Warning: {escape(w)}</i></p>' for w in r.warnings]
+        out += _heading_html(r, _badge(sev, _SEV_COLOR.get(sev, "#6b7280")))
         if r.shown or r.hidden:
-            out.append('<ul style="padding-left:20px;margin:0">')
-            out += [_finding_html(d, f) for f in r.shown]
+            out.append('<ul style="padding-left:18px;margin:0">')
+            out += [_group_html(d, g) for g in by_key(r.shown)]
             if r.hidden:
                 out.append(f'<li style="{_MUTED}">… and {r.hidden} more</li>')
             out.append("</ul>")
@@ -488,10 +574,7 @@ def render_html(d: Digest) -> str:
 
     if d.quiet_checks:
         out += [
-            (
-                '<h2 style="font-size:18px;margin:28px 0 4px;padding-top:12px;'
-                'border-top:1px solid #e5e7eb">Nothing to report</h2>'
-            ),
+            f'<h2 style="{_H2}">Nothing to report</h2>',
             f'<p style="{_MUTED};margin:0">{escape(", ".join(d.quiet_checks))}</p>',
         ]
     out += ["</div>", "</body></html>", ""]
