@@ -42,7 +42,7 @@ TOP_LEVEL_KEYS = {
     "output",
 }
 WINDOW_ENDS = ("now", "midnight")
-DEFAULT_SAMPLES = 3
+DEFAULT_SAMPLES = 2
 MAX_SAMPLES = 20
 
 
