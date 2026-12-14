@@ -243,6 +243,11 @@ identity provider, its login events are the next best thing.
   characters each, and the summary rows, so 8–20B local models do a good job.
   `gpt-oss:20b` (fits in 16 GB VRAM) works well; `qwen3:8b` is a fair
   fallback. Models are tried in order: `model`, then `fallback_models`.
+- The input has to fit in `num_ctx` (16384 by default) with
+  `answer_tokens` (4096) to spare for the answer. On a busy day vlogdigest
+  first sends fewer and shorter example lines, then fewer findings per
+  check, and logs that it did; raise `num_ctx` if that happens often. An
+  answer cut off by a full context is reported as such.
 - Use `llm.context` to describe your environment ("backup1 only runs at
   night", "we just migrated from X to Y"). It makes the triage much better.
 - `redact: true` (the default) replaces IPs and e-mail addresses with
