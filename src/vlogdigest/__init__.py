@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 """vlogdigest: a daily digest of what changed in your VictoriaLogs logs."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
