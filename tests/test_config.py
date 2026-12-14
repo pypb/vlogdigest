@@ -94,3 +94,19 @@ def test_ntfy() -> None:
     assert cfg.notify.ntfy is not None
     assert cfg.notify.ntfy.topic == "t"
     assert cfg.notify.when_quiet
+
+
+@pytest.mark.parametrize(
+    ("check", "msg"),
+    [
+        ({"type": "threshold", "value": "count_uniq(port) | delete n"}, "stats function"),
+        ({"type": "threshold", "value": "port"}, "stats function"),
+        ({"type": "volume", "value": "count_uniq(port)"}, "only for threshold and summary"),
+        ({"type": "patterns", "value": "count_uniq(port)"}, "only for threshold and summary"),
+    ],
+)
+def test_bad_value(check: dict[str, str], msg: str) -> None:
+    """A value must be a stats function, on a check type that supports it."""
+    cfg = {"victorialogs": {"url": "http://vl:9428"}, "checks": [{"name": "c", **check}]}
+    with pytest.raises(ConfigError, match=msg):
+        parse_config(cfg)

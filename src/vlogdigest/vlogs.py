@@ -55,13 +55,14 @@ def stats_query(  # noqa: PLR0913 (all but two are keyword-only)
     pipes: str = "",
     limit: int = 0,
     extra: str = "",
+    value: str = "count()",
 ) -> str:
-    """Build ``<time_range> (<filter>) <pipes> | stats by (...) count() n[, <extra>]``."""
+    """Build ``<time_range> (<filter>) <pipes> | stats by (...) <value> n[, <extra>]``."""
     q = f"{time_range} ({flt.strip() or '*'})"
     if pipes:
         q += f" {pipes.strip()}"
     by_clause = f"by ({', '.join(by)}) " if by else ""
-    q += f" | stats {by_clause}count() n"
+    q += f" | stats {by_clause}{value.strip()} n"
     if extra:
         q += f", {extra}"
     if limit:

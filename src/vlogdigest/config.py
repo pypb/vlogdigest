@@ -44,6 +44,8 @@ TOP_LEVEL_KEYS = {
 WINDOW_ENDS = ("now", "midnight")
 DEFAULT_SAMPLES = 2
 MAX_SAMPLES = 20
+# A stats function and its arguments: count_uniq(dst_port), max(duration).
+VALUE_RE = re.compile(r"[a-z_]+\([^|]*\)")
 
 
 class ConfigError(Exception):
@@ -127,12 +129,20 @@ class CheckConfig:
     ratio: float = 3.0
     zscore: float = 3.0
     silent_min: float = 0.0
+    # threshold and summary: what to count per group, a LogsQL stats
+    # function such as count_uniq(dst_port); the default counts lines.
+    value: str = "count()"
     # threshold
     threshold: int = 1
     # patterns
     new_min_count: int = 1
     spike_ratio: float = 5.0
     ignore_re: list[re.Pattern[str]] = field(init=False, repr=False)
+
+    @property
+    def counts_lines(self) -> bool:
+        """Whether the check counts log lines (the default value)."""
+        return self.value.replace(" ", "") == "count()"
 
     @property
     def sample_count(self) -> int:
@@ -182,6 +192,10 @@ class CheckConfig:
             _fail(f"check {self.name}: severity must be one of {SEVERITIES}")
         if self.pipes and not self.pipes.lstrip().startswith("|"):
             _fail(f"check {self.name}: pipes must start with '|'")
+        if not VALUE_RE.fullmatch(self.value.strip()):
+            _fail(f"check {self.name}: value must be a LogsQL stats function, e.g. count_uniq(x)")
+        if not self.counts_lines and self.type not in ("threshold", "summary"):
+            _fail(f"check {self.name}: value is only for threshold and summary checks")
         if "n" in self.by or "_msg" in self.by:
             _fail(f"check {self.name}: 'n' and '_msg' cannot be by fields")
         extra = set(self.normalize_fields) - set(self.by)

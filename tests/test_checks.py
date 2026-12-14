@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from conftest import FakeVL
 
 from vlogdigest.checks import CheckResult, Runner
+from vlogdigest.llm import build_input
 
 if TYPE_CHECKING:
     from conftest import MakeConfig
@@ -159,3 +160,34 @@ def test_error_is_captured(make_config: MakeConfig) -> None:
     res = Runner(cfg, Broken()).run(cfg.checks[0])
     assert res.error == "RuntimeError: down"
     assert res.findings == []
+
+
+def test_threshold_value(make_config: MakeConfig) -> None:
+    """A threshold on a stats function; its baseline is the mean per period."""
+    cfg = make_config(
+        [
+            {
+                "name": "scans",
+                "type": "threshold",
+                "by": ["hostname"],
+                "value": "count_uniq(dst_port)",
+                "threshold": 100,
+            },
+        ],
+        baseline={"periods": 3},
+    )
+    table = [(NO_OFFSET, rows(a=20, b=600))]
+    table += [(day(k), rows(b=30)) for k in (1, 2)]
+    res, vl = run(cfg, table)
+    assert [(f.key["hostname"], f.current) for f in res.findings] == [("b", 600)]
+    assert res.findings[0].baseline_mean == 20.0
+    stats = [q for q in vl.queries if "| stats " in q]
+    assert all("count_uniq(dst_port) n" in q for q in stats)
+    # The window, then one query per baseline period, none over the whole span.
+    assert [q.split(" (")[0] for q in stats] == [
+        "_time:1d",
+        "_time:1d offset 1d",
+        "_time:1d offset 2d",
+        "_time:1d offset 3d",
+    ]
+    assert build_input(cfg, [res])["checks"][0]["count_is"] == "count_uniq(dst_port)"

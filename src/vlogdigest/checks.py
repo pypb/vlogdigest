@@ -475,7 +475,25 @@ class Runner:
 
         The baseline is the ``periods * period`` before the current window,
         so with a 1h window and 7 x 1d it is the mean per hour of those 7 days.
+        A ``value`` other than a line count does not add up like that (the
+        distinct ports of a week are not 7 times those of a day): then it is
+        the mean of the same window in each baseline period, one query each.
         """
+        if not check.counts_lines:
+            sums: dict[Key, float] = {}
+            for k in range(1, self.periods + 1):
+                q = stats_query(
+                    self._tf(self.window, k * self.period),
+                    check.filter,
+                    by=by,
+                    pipes=pipes,
+                    limit=check.limit,
+                    value=check.value,
+                )
+                rows = self._q(res, q, check.limit)
+                for key, n in _group(rows, check, with_msg=with_msg).items():
+                    sums[key] = sums.get(key, 0.0) + n
+            return {key: v / self.periods for key, v in sums.items()}
         span = self.period * self.periods
         limit = check.limit * 4
         q = stats_query(self._tf(span, self.window), check.filter, by=by, pipes=pipes, limit=limit)
@@ -500,6 +518,7 @@ class Runner:
             pipes=pipes,
             limit=check.limit,
             extra=TIME_STATS,
+            value=check.value,
         )
         return _group_details(self._q(res, q, check.limit), check, with_msg=with_msg)
 

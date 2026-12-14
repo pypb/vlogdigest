@@ -262,14 +262,17 @@ def summary_md(d: Digest, r: CheckResult) -> list[str]:
             out += ["None in the window.", ""]
         return out
     cols = _summary_columns(r)
-    out.append("| " + " | ".join([*cols, "count", "when", ""]) + " |")
-    out.append("|" + "---|" * (len(cols) + 3))
+    out.append("| " + " | ".join([*cols, "count", "usually", "when", ""]) + " |")
+    out.append("|" + "---|" * (len(cols) + 4))
     for row in r.shown_rows:
         cells = [_md_cell(row.key.get(c, "")) for c in cols]
         new = "**new**" if row.is_new else ""
         link = f"[logs]({row.link})" if row.link else ""
         extra = " ".join(x for x in (new, link) if x)
-        out.append("| " + " | ".join([*cells, _num(row.current), d.span(row), extra]) + " |")
+        usual = "–" if row.is_new else _num(row.baseline_mean or 0.0)
+        out.append(
+            "| " + " | ".join([*cells, _num(row.current), usual, d.span(row), extra]) + " |",
+        )
     if r.hidden_rows:
         out.append(f"\n… and {r.hidden_rows} more")
     out.append("")
@@ -471,7 +474,8 @@ def _summary_html(d: Digest, r: CheckResult) -> list[str]:
             for v in (row.key.get(c, "") or "–",)
         )
         new = " " + _badge("new", "#2563eb") if row.is_new else ""
-        count = f'<span style="{_MUTED}"> ×{escape(_num(row.current))}</span>'
+        usual = "" if row.is_new else f" (usually {_num(row.baseline_mean or 0.0)})"
+        count = f'<span style="{_MUTED}"> ×{escape(_num(row.current))}{escape(usual)}</span>'
         out.append(
             f'<li style="margin:0 0 4px;{_WRAP}"><span style="{_MONO};font-size:13px">'
             f"{values}</span>{count}{new}{_meta_html(d, row)}</li>"

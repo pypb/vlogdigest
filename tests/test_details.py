@@ -222,9 +222,9 @@ def test_summary_rows(make_config: MakeConfig) -> None:
     assert digest.quiet
     assert digest.quiet_checks == []
     md = render_markdown(digest)
-    assert "| user | src_ip | count | when |  |" in md
-    assert "| bob | 198.51.100.9 | 1 | 23:59 | **new** [logs](" in md
-    assert "| alice | 192.0.2.1 | 5 | 06:00 | [logs](" in md
+    assert "| user | src_ip | count | usually | when |  |" in md
+    assert "| bob | 198.51.100.9 | 1 | – | 23:59 | **new** [logs](" in md
+    assert "| alice | 192.0.2.1 | 5 | 10 | 06:00 | [logs](" in md
     assert "deploy" not in md
     # New rows go out even when the digest is otherwise quiet.
     short = render_short(digest)
@@ -234,6 +234,7 @@ def test_summary_rows(make_config: MakeConfig) -> None:
     # A list, not a table: a wide table shrinks the whole mail on a phone.
     assert "<table" not in html
     assert "<b>bob</b> · 198.51.100.9" in html
+    assert "×5 (usually 10)" in html
     assert ">new</span>" in html
     assert 'href="#check-logins"' in html
     assert to_json(digest)["checks"][0]["rows"][0]["key"]["user"] == "bob"
@@ -243,6 +244,12 @@ def test_summary_rows(make_config: MakeConfig) -> None:
         "count": 1,
         "new": True,
     }
+    assert data["summaries"][0]["rows"][1] == {
+        "key": {"user": "alice", "src_ip": "192.0.2.1"},
+        "count": 5,
+        "usual": round(res.rows[1].baseline_mean or 0, 1),
+    }
+    assert "count_is" not in data["summaries"][0]
     assert data["checks_without_findings"] == []
 
 

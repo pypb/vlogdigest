@@ -103,8 +103,12 @@ actual log lines: use them to tell what happened.
 
 "summaries" lists informational rows, such as successful logins per user \
 and source. They are not problems by themselves; a row with "new": true \
-was not seen in the baseline. Mention a row only if it looks unexpected \
-(e.g. a login from an unusual source), as a low or medium item.
+was not seen in the baseline, "usual" is its mean count per window in the \
+baseline. Mention a row only if it looks unexpected (e.g. a login from an \
+unusual source, or a count many times its usual one), as a low or medium \
+item.
+A check with "count_is" counts that LogsQL stats function per group instead \
+of log lines, e.g. count_uniq(dst_port) is the number of distinct ports.
 
 Rules:
 - Only use the data given. Do not invent hosts, services or events.
@@ -162,20 +166,49 @@ def _cap(items: list[Finding], lim: InputLimits) -> list[Finding]:
     return items if lim.max_findings is None else items[: lim.max_findings]
 
 
+def _llm_row(row: Finding) -> dict[str, Any]:
+    d: dict[str, Any] = {"key": row.key, "count": row.current}
+    if row.is_new:
+        d["new"] = True
+    else:
+        d["usual"] = round(row.baseline_mean or 0.0, 1)
+    return d
+
+
 def _llm_summary(r: CheckResult, lim: InputLimits) -> dict[str, Any]:
     s: dict[str, Any] = {"name": r.check.name}
     if r.check.description:
         s["description"] = r.check.description
     if r.error:
         s["error"] = r.error
+    if not r.check.counts_lines:
+        s["count_is"] = r.check.value
     rows = _cap(r.shown_rows, lim)
-    s["rows"] = [
-        {"key": row.key, "count": row.current, **({"new": True} if row.is_new else {})}
-        for row in rows
-    ]
+    s["rows"] = [_llm_row(row) for row in rows]
     if len(r.rows) > len(rows):
         s["more_rows_not_shown"] = len(r.rows) - len(rows)
     return s
+
+
+def _llm_check(r: CheckResult, lim: InputLimits) -> dict[str, Any]:
+    c: dict[str, Any] = {
+        "name": r.check.name,
+        "type": r.check.type,
+        "configured_severity": r.check.severity,
+    }
+    if not r.check.counts_lines:
+        c["count_is"] = r.check.value
+    if r.check.description:
+        c["description"] = r.check.description
+    if r.error:
+        c["error"] = r.error
+    if r.warnings:
+        c["warnings"] = r.warnings
+    shown = _cap(r.shown, lim)
+    c["findings"] = [_llm_finding(f, lim) for f in shown]
+    if len(r.findings) > len(shown):
+        c["more_findings_not_shown"] = len(r.findings) - len(shown)
+    return c
 
 
 def build_input(
@@ -195,22 +228,7 @@ def build_input(
         if not r.findings and not r.error:
             quiet.append(r.check.name)
             continue
-        c: dict[str, Any] = {
-            "name": r.check.name,
-            "type": r.check.type,
-            "configured_severity": r.check.severity,
-        }
-        if r.check.description:
-            c["description"] = r.check.description
-        if r.error:
-            c["error"] = r.error
-        if r.warnings:
-            c["warnings"] = r.warnings
-        shown = _cap(r.shown, lim)
-        c["findings"] = [_llm_finding(f, lim) for f in shown]
-        if len(r.findings) > len(shown):
-            c["more_findings_not_shown"] = len(r.findings) - len(shown)
-        checks.append(c)
+        checks.append(_llm_check(r, lim))
     data: dict[str, Any] = {"checks": checks, "checks_without_findings": quiet}
     if summaries:
         data["summaries"] = summaries

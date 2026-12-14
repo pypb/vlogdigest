@@ -85,6 +85,20 @@ checks:
     by: [hostname]
     threshold: 50
 
+  # value counts something else than lines per group: any LogsQL stats
+  # function (threshold and summary checks). Here: blocked connections in
+  # a firewall log, flagging sources that tried many distinct ports, i.e. a
+  # port scan. Its "usually" is the mean of the same window in each
+  # baseline period.
+  - name: port-scans
+    type: threshold
+    description: Sources whose blocked connections went to many distinct ports.
+    filter: 'service_name:firewall "action=block"'
+    pipes: '| extract "src=<src_ip> dst=<dst_ip> dport=<dst_port> "'
+    by: [src_ip]
+    value: count_uniq(dst_port)
+    threshold: 100
+
   # patterns: matching lines grouped by message (numbers and ids collapsed).
   # Flags patterns missing from the baseline and ones much more frequent.
   - name: error-patterns
@@ -102,7 +116,7 @@ checks:
 
   # summary: lines matching a filter per group, all listed (not
   # flagged). Rows not seen in the baseline are marked new; those also go
-  # into the push notification. Here: successful logins per host, service,
+  # into the push notification. The LLM also gets each row's usual count. Here: successful logins per host, service,
   # user and source, one extract per log format. Add your own.
   - name: logins
     type: summary

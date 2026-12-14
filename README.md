@@ -197,7 +197,8 @@ the `keyUsage` extension, which older home-made CAs sometimes lack.
 | `samples` | all | example lines per finding: the earliest and the latest (default 2 for threshold and patterns, else 0) |
 | `limit` | all | maximum groups per query (default 5000) |
 | `min_count`, `ratio`, `zscore`, `silent_min` | volume | see the example config |
-| `threshold` | threshold | flag groups with at least this many lines |
+| `threshold` | threshold | flag groups with at least this many lines (or of `value`) |
+| `value` | threshold, summary | LogsQL stats function to count per group instead of lines, e.g. `count_uniq(dst_port)`; default `count()` |
 | `new_min_count`, `min_count`, `spike_ratio` | patterns | see the example config |
 
 ## Links and example lines
