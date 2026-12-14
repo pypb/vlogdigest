@@ -199,6 +199,9 @@ class LLMConfig:
     fallback_models: list[str] = field(default_factory=list)
     timeout: float = 600.0
     num_ctx: int = 16384
+    # Room kept in num_ctx for the answer, thinking included; the input is
+    # trimmed to fit the rest.
+    answer_tokens: int = 4096
     temperature: float = 0.2
     think: bool | str | None = None
     keep_alive: str | None = None
@@ -220,6 +223,8 @@ class LLMConfig:
             _fail("llm.model is required when llm.enabled is true")
         if self.api_key and self.username:
             _fail("llm: use either api_key or username/password, not both")
+        if not 0 < self.answer_tokens < self.num_ctx:
+            _fail("llm.answer_tokens must be positive and less than llm.num_ctx")
         _check_ca("llm", self.ca_file)
 
 

@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 
 from vlogdigest import llm
@@ -145,3 +147,56 @@ def test_render_html(make_config: MakeConfig) -> None:
     assert "<b>boom</b>" not in html
     assert "&lt;b&gt;boom&lt;/b&gt; at " in html
     assert "<b>ha1</b>" in html
+
+
+def test_fit_input_trims_to_num_ctx(make_config: MakeConfig) -> None:
+    """A big input loses its samples, then findings, until it fits."""
+    cfg = make_config(
+        [{"name": "pat", "type": "patterns", "max_findings": 50}],
+        llm={"enabled": True, "model": "m1", "num_ctx": 3000, "answer_tokens": 1500},
+    )
+    sample = {"_time": "2026-01-02T03:04:05Z", "_msg": "error on web1: " + "x" * 400}
+    findings = [
+        Finding("new_pattern", {"hostname": f"web{i}"}, 10, message=f"failure <N> in step {i}")
+        for i in range(50)
+    ]
+    for f in findings:
+        f.samples = [sample, sample]
+    res = CheckResult(cfg.checks[0], findings)
+
+    full = json.dumps(llm.build_input(cfg, [res]))
+    assert llm.estimate_tokens(full) > 3000
+    user, _ = llm.fit_input(cfg, [res], "system")
+    assert llm.estimate_tokens(user) <= 3000 - 1500 - llm.estimate_tokens("system")
+    data = json.loads(user.removeprefix("Findings:\n"))
+    shown = data["checks"][0]["findings"]
+    assert len(shown) < 50
+    assert data["checks"][0]["more_findings_not_shown"] == 50 - len(shown)
+    assert all("samples" not in f for f in shown)
+
+    # Small enough as it is: nothing is trimmed.
+    user, _ = llm.fit_input(cfg, [CheckResult(cfg.checks[0], findings[:2])], "system")
+    data = json.loads(user.removeprefix("Findings:\n"))
+    assert len(data["checks"][0]["findings"][0]["samples"]) == 2
+
+
+def test_chat_reports_cut_off_answer(make_config: MakeConfig) -> None:
+    """An answer that hit the end of the context gets a clear error."""
+    cfg = make_config([{"name": "t", "type": "threshold"}], llm={"enabled": True, "model": "m1"})
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "m1",
+                "message": {"role": "assistant", "content": '{"overall": "hi'},
+                "done": True,
+                "done_reason": "length",
+                "prompt_eval_count": 15000,
+                "eval_count": 1384,
+            },
+        )
+
+    client = llm.make_client(cfg.llm, transport=httpx.MockTransport(handler))
+    with pytest.raises(llm.LLMError, match=r"cut off after 1384 tokens.*prompt of 15000"):
+        llm.chat(client, cfg.llm, "m1", "s", "u")

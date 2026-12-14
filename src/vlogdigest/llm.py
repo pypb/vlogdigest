@@ -33,6 +33,30 @@ LEVELS = ("ok", "low", "medium", "high")
 # what happened without filling the context.
 LLM_SAMPLES = 2
 LLM_SAMPLE_LEN = 300
+# A rough, cautious token count: JSON full of log lines, numbers and
+# punctuation runs at about 3 characters a token or more.
+CHARS_PER_TOKEN = 3
+
+
+@dataclass(frozen=True)
+class InputLimits:
+    """How much of each check the model gets."""
+
+    samples: int = LLM_SAMPLES
+    sample_len: int = LLM_SAMPLE_LEN
+    max_findings: int | None = None  # per check, on top of its max_findings
+
+
+# Tried in turn until the input fits: fewer and shorter samples first, then
+# fewer findings per check (the rest only counted in more_findings_not_shown).
+INPUT_LIMITS = (
+    InputLimits(),
+    InputLimits(samples=1, sample_len=200),
+    InputLimits(samples=0),
+    InputLimits(samples=0, max_findings=10),
+    InputLimits(samples=0, max_findings=5),
+    InputLimits(samples=0, max_findings=3),
+)
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -121,41 +145,52 @@ class LLMError(Exception):
     """The LLM triage failed."""
 
 
-def _llm_finding(f: Finding) -> dict[str, Any]:
+def _llm_finding(f: Finding, lim: InputLimits) -> dict[str, Any]:
     """Return a finding for the model: no link, and at most a few short samples."""
     d = f.to_dict()
     d.pop("link", None)
-    if f.samples:
+    d.pop("samples", None)
+    if f.samples and lim.samples:
         d["samples"] = [
-            {"_time": s["_time"], "_msg": s["_msg"][:LLM_SAMPLE_LEN]}
-            for s in f.samples[-LLM_SAMPLES:]
+            {"_time": s["_time"], "_msg": s["_msg"][: lim.sample_len]}
+            for s in f.samples[-lim.samples :]
         ]
     return d
 
 
-def _llm_summary(r: CheckResult) -> dict[str, Any]:
+def _cap(items: list[Finding], lim: InputLimits) -> list[Finding]:
+    return items if lim.max_findings is None else items[: lim.max_findings]
+
+
+def _llm_summary(r: CheckResult, lim: InputLimits) -> dict[str, Any]:
     s: dict[str, Any] = {"name": r.check.name}
     if r.check.description:
         s["description"] = r.check.description
     if r.error:
         s["error"] = r.error
+    rows = _cap(r.shown_rows, lim)
     s["rows"] = [
         {"key": row.key, "count": row.current, **({"new": True} if row.is_new else {})}
-        for row in r.shown_rows
+        for row in rows
     ]
-    if r.hidden_rows:
-        s["more_rows_not_shown"] = r.hidden_rows
+    if len(r.rows) > len(rows):
+        s["more_rows_not_shown"] = len(r.rows) - len(rows)
     return s
 
 
-def build_input(cfg: Config, results: list[CheckResult]) -> dict[str, Any]:
+def build_input(
+    cfg: Config,
+    results: list[CheckResult],
+    limits: InputLimits | None = None,
+) -> dict[str, Any]:
     """Return the findings as the JSON document the model gets."""
+    lim = limits or InputLimits()
     checks = []
     quiet = []
     summaries = []
     for r in results:
         if r.check.type == "summary":
-            summaries.append(_llm_summary(r))
+            summaries.append(_llm_summary(r, lim))
             continue
         if not r.findings and not r.error:
             quiet.append(r.check.name)
@@ -171,9 +206,10 @@ def build_input(cfg: Config, results: list[CheckResult]) -> dict[str, Any]:
             c["error"] = r.error
         if r.warnings:
             c["warnings"] = r.warnings
-        c["findings"] = [_llm_finding(f) for f in r.shown]
-        if r.hidden:
-            c["more_findings_not_shown"] = r.hidden
+        shown = _cap(r.shown, lim)
+        c["findings"] = [_llm_finding(f, lim) for f in shown]
+        if len(r.findings) > len(shown):
+            c["more_findings_not_shown"] = len(r.findings) - len(shown)
         checks.append(c)
     data: dict[str, Any] = {"checks": checks, "checks_without_findings": quiet}
     if summaries:
@@ -231,6 +267,13 @@ def chat(client: ollama.Client, llm: LLMConfig, model: str, system: str, user: s
         msg = f"{model}: {e}"
         raise LLMError(msg) from e
     content = reply.message.content or ""
+    if reply.done_reason == "length":
+        msg = (
+            f"{model}: answer cut off after {reply.eval_count} tokens, with a prompt of "
+            f"{reply.prompt_eval_count} tokens in a context of {llm.num_ctx}: "
+            "raise llm.num_ctx or llm.answer_tokens"
+        )
+        raise LLMError(msg)
     try:
         return json.loads(content)
     except json.JSONDecodeError as e:
@@ -280,6 +323,46 @@ def validate_answer(out: JSON) -> dict[str, Any]:
     return out
 
 
+def estimate_tokens(text: str) -> int:
+    """Return a cautious estimate of the tokens in ``text``."""
+    return len(text) // CHARS_PER_TOKEN + 1
+
+
+def fit_input(
+    cfg: Config,
+    results: list[CheckResult],
+    system: str,
+) -> tuple[str, Redactor | None]:
+    """Return the user message, trimmed to fit the context, and its redactor.
+
+    The context must hold the system prompt, the input and the answer
+    (``answer_tokens``, thinking included). If even the smallest input does
+    not fit, it is sent anyway: the model's error then says so.
+    """
+    llm = cfg.llm
+    budget = llm.num_ctx - llm.answer_tokens - estimate_tokens(system)
+    for i, lim in enumerate(INPUT_LIMITS):
+        data = build_input(cfg, results, lim)
+        redactor = Redactor(llm.redact_patterns) if llm.redact else None
+        if redactor:
+            data = redactor.obj(data)
+        user = "Findings:\n" + json.dumps(data, ensure_ascii=False)
+        tokens = estimate_tokens(user)
+        if tokens <= budget:
+            break
+        if i == len(INPUT_LIMITS) - 1:
+            log.warning(
+                "llm input of ~%d tokens does not fit the ~%d left in num_ctx %d",
+                tokens,
+                budget,
+                llm.num_ctx,
+            )
+    if i:
+        log.info("llm input trimmed to fit num_ctx: %s", lim)
+    log.debug("llm input: %d characters, ~%d tokens", len(user), tokens)
+    return user, redactor
+
+
 def assess(
     cfg: Config,
     results: list[CheckResult],
@@ -290,16 +373,11 @@ def assess(
     """Ask the configured models in turn; raise LLMError if all fail."""
     llm = cfg.llm
     client = client or make_client(llm)
-    data = build_input(cfg, results)
-    redactor = Redactor(llm.redact_patterns) if llm.redact else None
-    if redactor:
-        data = redactor.obj(data)
     system = SYSTEM_PROMPT.format(
         window=window_label or cfg.window_label(None),
         baseline=f"{cfg.baseline_periods} × {cfg.baseline_period}",
     )
-    user = "Findings:\n" + json.dumps(data, indent=1, ensure_ascii=False)
-    log.debug("llm input: %d characters", len(user))
+    user, redactor = fit_input(cfg, results, system)
 
     errors = []
     for model in [llm.model, *llm.fallback_models]:

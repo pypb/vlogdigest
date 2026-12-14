@@ -146,6 +146,10 @@ llm:
   # ca_file: /etc/vlogdigest/ca.pem
   timeout: 600
   num_ctx: 16384
+  # Tokens of num_ctx kept free for the answer, thinking included. When the
+  # findings do not fit in the rest, the model gets fewer and shorter sample
+  # lines, then fewer findings per check (the others only counted).
+  answer_tokens: 4096
   # think: low          # for reasoning models: true/false or low/medium/high
   # keep_alive: 5m      # how long Ollama keeps the model loaded afterwards
   # Replace IPs and e-mail addresses (plus these regexes) with placeholders
